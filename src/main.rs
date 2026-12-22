@@ -1,11 +1,12 @@
 mod capture;
+mod stitch;
 
 use capture::{
-    FrameCapturer, OverlayConfig, PreviewConfig, PreviewCropEdge, PreviewEdge, PreviewOptions,
+    FrameCapturer, OverlayConfig, PreviewConfig, PreviewCropDrag, PreviewCropEdge, PreviewOptions,
     Rect, parse_color,
 };
 use image::{
-    ImageBuffer, ImageEncoder, Rgba,
+    ExtendedColorType, ImageEncoder, ImageFormat,
     codecs::png::{CompressionType, FilterType, PngEncoder},
     imageops::{self, FilterType as ResizeFilterType},
 };
@@ -18,19 +19,18 @@ use std::process::{Command, Stdio};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
-    mpsc,
 };
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use stitch::{Edge, Image, StitchResult, StitchStatus, Stitcher};
 
 const APP_NAME: &str = "wl-longshot";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const DEFAULT_FPS: u32 = 15;
+const DEFAULT_FPS: u32 = 60;
 const PREVIEW_UI_TICK: Duration = Duration::from_millis(8);
+const STOP_MENU_ATTEMPTS: u32 = 10;
 const CLIPBOARD_MAX_PIXELS: u64 = 24_000_000;
 const CLIPBOARD_MAX_HEIGHT: u32 = 16_000;
-
-type Image = ImageBuffer<Rgba<u8>, Vec<u8>>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Backend {
@@ -100,59 +100,6 @@ struct TimingStats {
     post_process: Duration,
 }
 
-#[derive(Debug)]
-struct Stitcher {
-    full: Option<Image>,
-    full_cols: Vec<[f32; 3]>,
-    last_cols: Vec<[f32; 3]>,
-    last_signature: Option<Vec<u8>>,
-    anchor_pos: i32,
-    last_offset: i32,
-    pending_edge: Option<Edge>,
-    growth_edge: Option<Edge>,
-    frames: usize,
-    accepted: usize,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Edge {
-    Start,
-    End,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum StitchStatus {
-    FirstFrame,
-    Appended,
-    NoProgress,
-    NoMatch,
-}
-
-#[derive(Clone, Copy, Debug)]
-#[allow(dead_code)]
-struct StitchResult {
-    status: StitchStatus,
-    added: u32,
-    edge: Option<Edge>,
-    position: i32,
-    frame_len: u32,
-}
-
-impl StitchResult {
-    fn accepted(self) -> bool {
-        matches!(
-            self.status,
-            StitchStatus::FirstFrame | StitchStatus::Appended
-        )
-    }
-}
-
-#[derive(Debug)]
-struct MatchResult {
-    pos: i32,
-    diff: f32,
-}
-
 fn main() {
     if let Err(error) = run() {
         eprintln!("error: {error}");
@@ -179,6 +126,7 @@ enum OutputTarget {
     Stdout,
 }
 
+/// What the preview shows of the stitched image.
 #[derive(Debug)]
 struct PreviewView {
     zoomed: bool,
@@ -188,10 +136,8 @@ struct PreviewView {
     edge: Option<Edge>,
     capture_pos: u32,
     capture_len: u32,
-    crop_enabled: bool,
     crop_top: u32,
     crop_bottom: u32,
-    crop_image_height: u32,
 }
 
 impl Default for PreviewView {
@@ -204,72 +150,168 @@ impl Default for PreviewView {
             edge: None,
             capture_pos: 0,
             capture_len: 0,
-            crop_enabled: true,
             crop_top: 0,
             crop_bottom: 0,
-            crop_image_height: 0,
         }
     }
 }
 
+impl PreviewView {
+    /// Moves on to a new frame; `height` is that of the stitched image.
+    fn follow(&mut self, outcome: StitchResult, height: u32) {
+        self.capture_pos = (outcome.position.max(0) as u32).min(height.saturating_sub(1));
+        self.capture_len = outcome.frame_len;
+        if !outcome.accepted() {
+            return;
+        }
+        self.following = true;
+        self.scrub_pos = self.capture_pos;
+        self.frame_len = outcome.frame_len;
+        self.edge = outcome.edge;
+        // A cut stays at the same content while the image grows behind it.
+        match outcome.edge {
+            Some(Edge::Start) if self.crop_top > 0 => self.crop_top += outcome.added,
+            Some(Edge::End) if self.crop_bottom > 0 => self.crop_bottom += outcome.added,
+            _ => {}
+        }
+    }
+
+    /// Scrolls by a wheel movement; `visible` is the number of rows in view.
+    fn scroll(&mut self, delta: f32, visible: u32, height: u32) {
+        let notches = (delta.abs() / 15.0).max(0.6);
+        let amount = (notches * (visible / 5).max(24) as f32).round() as u32;
+        self.scrub_pos = if delta < 0.0 {
+            self.scrub_pos.saturating_sub(amount)
+        } else {
+            self.scrub_pos.saturating_add(amount)
+        }
+        .min(height.saturating_sub(1));
+        self.following = false;
+    }
+
+    fn drag_crop(&mut self, height: u32, drag: PreviewCropDrag) {
+        match drag.edge {
+            PreviewCropEdge::Top => {
+                self.crop_top = drag
+                    .source_y
+                    .min(height.saturating_sub(self.crop_bottom + 1));
+            }
+            PreviewCropEdge::Bottom => {
+                let bottom = drag.source_y.max(self.crop_top + 1).min(height);
+                self.crop_bottom = height - bottom;
+            }
+        }
+    }
+
+    fn options(&self, width: u32) -> PreviewOptions {
+        PreviewOptions {
+            width,
+            zoomed: self.zoomed,
+            source_pos: self.scrub_pos,
+            frame_len: if self.following { self.frame_len } else { 0 },
+            edge: self.edge.filter(|_| self.following),
+            capture_pos: self.capture_pos,
+            capture_len: self.capture_len,
+            crop_top: self.crop_top,
+            crop_bottom: self.crop_bottom,
+        }
+    }
+}
+
+/// Writes the growing image to a directory for other programs to show. Works
+/// on its own thread, as encoding takes longer than there is between frames;
+/// updates that arrive meanwhile are combined.
 struct StreamWriter {
     dir: PathBuf,
     keep_frames: bool,
     every: usize,
     index: usize,
-    accepted_seen: usize,
+    updates: usize,
+    pending: bool,
+    worker: Option<JoinHandle<Result<(), String>>>,
 }
 
 impl StreamWriter {
     fn new(dir: PathBuf, keep_frames: bool, every: usize) -> Result<Self, String> {
-        let frames_dir = dir.join("frames");
-        fs::create_dir_all(&dir)
-            .map_err(|error| format!("failed to create {}: {error}", dir.display()))?;
-        if keep_frames {
-            fs::create_dir_all(&frames_dir)
-                .map_err(|error| format!("failed to create {}: {error}", frames_dir.display()))?;
-        }
+        let created = if keep_frames {
+            dir.join("frames")
+        } else {
+            dir.clone()
+        };
+        fs::create_dir_all(&created)
+            .map_err(|error| format!("failed to create {}: {error}", created.display()))?;
         Ok(Self {
             dir,
             keep_frames,
             every,
             index: 0,
-            accepted_seen: 0,
+            updates: 0,
+            pending: false,
+            worker: None,
         })
     }
 
-    fn write_update(
-        &mut self,
-        image: &Image,
-        frames: usize,
-        accepted: usize,
-    ) -> Result<(), String> {
-        self.accepted_seen += 1;
-        if self.accepted_seen % self.every != 0 {
+    /// To be called for every frame; `accepted` tells whether it was added.
+    fn update(&mut self, stitcher: &Stitcher, accepted: bool) -> Result<(), String> {
+        if accepted {
+            self.updates += 1;
+            self.pending |= self.updates.is_multiple_of(self.every);
+        }
+        if self.pending && self.worker.as_ref().is_none_or(JoinHandle::is_finished) {
+            self.write(stitcher)?;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, stitcher: &Stitcher) -> Result<(), String> {
+        if self.pending {
+            self.write(stitcher)?;
+        }
+        self.wait()
+    }
+
+    fn wait(&mut self) -> Result<(), String> {
+        match self.worker.take().map(JoinHandle::join) {
+            Some(Ok(result)) => result,
+            Some(Err(_)) => Err("stream writer panicked".to_string()),
+            None => Ok(()),
+        }
+    }
+
+    fn write(&mut self, stitcher: &Stitcher) -> Result<(), String> {
+        self.wait()?;
+        let Some(image) = stitcher.image().cloned() else {
             return Ok(());
-        }
+        };
+        self.pending = false;
         self.index += 1;
-        let frame_rel = format!("frames/{:06}.png", self.index);
-        if self.keep_frames {
-            let frame_path = self.dir.join(&frame_rel);
-            write_png_atomic(image, &frame_path)?;
-        }
-        write_png_atomic(image, &self.dir.join("latest.png"))?;
+        let dir = self.dir.clone();
+        let frame = self
+            .keep_frames
+            .then(|| format!("frames/{:06}.png", self.index));
         let manifest = format!(
             "{{\n  \"version\": 1,\n  \"index\": {},\n  \"latest\": \"latest.png\",\n  \"frame\": {},\n  \"width\": {},\n  \"height\": {},\n  \"frames\": {},\n  \"accepted\": {},\n  \"updated_at_ms\": {}\n}}\n",
             self.index,
-            if !self.keep_frames {
-                "null".to_string()
-            } else {
-                format!("\"{frame_rel}\"")
+            match &frame {
+                Some(frame) => format!("\"{frame}\""),
+                None => "null".to_string(),
             },
             image.width(),
             image.height(),
-            frames,
-            accepted,
+            stitcher.frames(),
+            stitcher.accepted(),
             now_millis(),
         );
-        write_text_atomic(&manifest, &self.dir.join("manifest.json"))
+        self.worker = Some(thread::spawn(move || {
+            let png =
+                encode_png(&image).map_err(|error| format!("failed to encode PNG: {error}"))?;
+            if let Some(frame) = frame {
+                write_atomic(&png, &dir.join(frame))?;
+            }
+            write_atomic(&png, &dir.join("latest.png"))?;
+            write_atomic(manifest.as_bytes(), &dir.join("manifest.json"))
+        }));
+        Ok(())
     }
 }
 
@@ -298,6 +340,7 @@ fn parse_args(args: Vec<String>) -> Result<Config, String> {
         menu_cmd: None,
     };
 
+    let mut copy = None;
     let mut positional = Vec::new();
     let mut index = 0;
     while index < args.len() {
@@ -332,8 +375,8 @@ fn parse_args(args: Vec<String>) -> Result<Config, String> {
                     return Err("fps must be in 1..120".to_string());
                 }
             }
-            "-c" | "--copy" => config.copy = true,
-            "--no-copy" => config.copy = false,
+            "-c" | "--copy" => copy = Some(true),
+            "--no-copy" => copy = Some(false),
             "--open" => config.open = true,
             "--edit" => config.edit = true,
             "--debug-dir" => {
@@ -341,10 +384,11 @@ fn parse_args(args: Vec<String>) -> Result<Config, String> {
                 config.debug_dir = Some(PathBuf::from(take_arg(&args, index, "--debug-dir")?));
             }
             "--debug-timing" => config.debug_timing = true,
-            "--no-boarder" | "--no-border" => config.show_border = false,
-            "--boarder-color" | "--border-color" => {
+            // "boarder" is how these were spelled at first.
+            "--no-border" | "--no-boarder" => config.show_border = false,
+            "--border-color" | "--boarder-color" => {
                 index += 1;
-                let value = take_arg(&args, index, "--boarder-color")?;
+                let value = take_arg(&args, index, "--border-color")?;
                 config.border_color = Some(
                     parse_color(&value).ok_or_else(|| format!("invalid border color: {value}"))?,
                 );
@@ -397,7 +441,9 @@ fn parse_args(args: Vec<String>) -> Result<Config, String> {
                 println!("grim");
                 std::process::exit(0);
             }
-            value if value.starts_with('-') => return Err(format!("unknown option: {value}")),
+            value if value.starts_with('-') && value != "-" => {
+                return Err(format!("unknown option: {value}"));
+            }
             value => positional.push(value.to_string()),
         }
         index += 1;
@@ -409,6 +455,8 @@ fn parse_args(args: Vec<String>) -> Result<Config, String> {
     if config.output.is_none() {
         config.output = positional.pop();
     }
+    // Copying is the default only where it is possible.
+    config.copy = copy.unwrap_or(config.output.as_deref() != Some("-"));
     if config.copy && config.output.as_deref() == Some("-") {
         return Err("--copy cannot be used with stdout output".to_string());
     }
@@ -465,25 +513,27 @@ fn print_help() {
     );
     println!("  -b, --backend <name>    Backend: frame, grim. Defaults to frame.");
     println!("      --list-backends     Print available backends and quit.");
-    println!("  -f, --fps <n>           Frame capture rate. Defaults to 15.");
-    println!("      --no-boarder        Hide the capture border overlay.");
-    println!("      --boarder-color <c> Set border color, e.g. '#d2c973'.");
+    println!("  -f, --fps <n>           Highest capture rate. Defaults to {DEFAULT_FPS}.");
+    println!("                         Fast scrolling needs a high rate: frames have to overlap.");
+    println!("      --no-border         Hide the capture border overlay.");
+    println!("      --border-color <c>  Set border color, e.g. '#d2c973'.");
     println!(
         "      --preview           Show a live layer-shell preview beside the capture region. Enabled by default."
     );
-    println!("      --no-preview       Disable the live layer-shell preview.");
+    println!("      --no-preview        Disable the live layer-shell preview.");
     println!("      --preview-width <n> Preview content width in pixels. Defaults to 320.");
     println!("                         Left-click preview to zoom; use mouse wheel to scroll.");
     println!("      --stream <dir>      Write accepted intermediate PNGs to a stream directory.");
     println!("      --stream-keep-frames  Also keep numbered PNG snapshots under frames/.");
-    println!("      --stream-every <n>  Stream every N accepted updates. Defaults to 1.");
+    println!("      --stream-every <n>  Stream after every N accepted updates, or as fast as");
+    println!("                         they can be written. Defaults to 1.");
     println!("      --grim-mode <mode>  Grim mode: auto, manual. Defaults to auto.");
     println!("      --no-grim-fixed-width  Allow manual grim captures to change width.");
     println!("      --no-grim-dedup     Append manual grim captures without overlap dedup.");
     println!("      --control <mode>    Control mode: stdin, menu. Defaults to stdin.");
     println!("      --menu-cmd <cmd>    Menu command for --control menu.");
     println!(
-        "  -c, --copy              Copy result to clipboard with wl-copy. Enabled by default."
+        "  -c, --copy              Copy result to clipboard with wl-copy. Enabled by default, except for stdout."
     );
     println!("      --no-copy           Do not copy result to clipboard.");
     println!("      --open              Open result with xdg-open.");
@@ -519,19 +569,19 @@ fn now_millis() -> u128 {
 }
 
 fn write_png_atomic(image: &Image, path: &Path) -> Result<(), String> {
+    let png = encode_png(image)
+        .map_err(|error| format!("failed to encode {}: {error}", path.display()))?;
+    write_atomic(&png, path)
+}
+
+fn write_atomic(content: &[u8], path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|error| format!("failed to create {}: {error}", parent.display()))?;
     }
     let tmp = path.with_extension("tmp");
-    {
-        let mut file = File::create(&tmp)
-            .map_err(|error| format!("failed to create {}: {error}", tmp.display()))?;
-        encode_png_fast(image, &mut file)
-            .map_err(|error| format!("failed to write {}: {error}", tmp.display()))?;
-        file.flush()
-            .map_err(|error| format!("failed to flush {}: {error}", tmp.display()))?;
-    }
+    fs::write(&tmp, content)
+        .map_err(|error| format!("failed to write {}: {error}", tmp.display()))?;
     fs::rename(&tmp, path).map_err(|error| {
         format!(
             "failed to rename {} to {}: {error}",
@@ -541,378 +591,357 @@ fn write_png_atomic(image: &Image, path: &Path) -> Result<(), String> {
     })
 }
 
-fn write_text_atomic(text: &str, path: &Path) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("failed to create {}: {error}", parent.display()))?;
+/// What a capture consists of, whichever backend delivers the frames.
+struct Session<'a> {
+    config: &'a Config,
+    /// Also draws the border and the preview. Absent if there is nothing to do.
+    capturer: Option<FrameCapturer>,
+    stitcher: Stitcher,
+    view: PreviewView,
+    stream: Option<StreamWriter>,
+    log: Option<DebugLog>,
+    timing: TimingStats,
+}
+
+impl<'a> Session<'a> {
+    fn new(config: &'a Config, capturer: Option<FrameCapturer>) -> Result<Self, String> {
+        Ok(Self {
+            config,
+            capturer,
+            stitcher: Stitcher::new(),
+            view: PreviewView::default(),
+            stream: config
+                .stream
+                .clone()
+                .map(|dir| StreamWriter::new(dir, config.stream_keep_frames, config.stream_every))
+                .transpose()?,
+            log: config.debug_dir.as_deref().map(DebugLog::new).transpose()?,
+            timing: TimingStats::default(),
+        })
     }
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, text).map_err(|error| format!("failed to write {}: {error}", tmp.display()))?;
-    fs::rename(&tmp, path).map_err(|error| {
-        format!(
-            "failed to rename {} to {}: {error}",
-            tmp.display(),
-            path.display()
+
+    /// Stitches frames until the user stops, at the configured rate.
+    fn record(
+        &mut self,
+        stop: &Stop,
+        mut capture: impl FnMut(&mut Self) -> Result<Option<Image>, String>,
+    ) -> Result<(), String> {
+        let interval = Duration::from_secs_f64(1.0 / self.config.fps as f64);
+        while !stop.requested() {
+            let start = Instant::now();
+            let next = start + interval;
+            let frame = capture(self)?;
+            self.timing.capture += start.elapsed();
+            let Some(frame) = frame else {
+                break;
+            };
+            self.add_frame(frame)?;
+            while !stop.requested() {
+                let left = next.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                thread::sleep(left.min(PREVIEW_UI_TICK));
+                self.poll_preview()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Replaces an error by `otherwise` if there is an image worth keeping.
+    fn salvage<T>(&self, result: Result<T, String>, otherwise: T) -> Result<T, String> {
+        match result {
+            Err(error) if self.stitcher.image().is_some() => {
+                eprintln!("error: {error}");
+                Ok(otherwise)
+            }
+            result => result,
+        }
+    }
+
+    fn add_frame(&mut self, frame: Image) -> Result<(), String> {
+        if let Some(log) = &mut self.log {
+            log.save_frame(&frame)?;
+        }
+        let start = Instant::now();
+        let outcome = self.stitcher.push_frame(frame);
+        self.timing.stitch += start.elapsed();
+        self.publish(outcome)
+    }
+
+    /// Lets the log, the stream and the preview know about a new frame.
+    fn publish(&mut self, outcome: StitchResult) -> Result<(), String> {
+        let Some(image) = self.stitcher.image() else {
+            return Ok(());
+        };
+        if let Some(log) = &mut self.log {
+            log.write(outcome, image.height())?;
+        }
+        if let Some(stream) = &mut self.stream {
+            stream.update(&self.stitcher, outcome.accepted())?;
+        }
+        // Other frames leave the image as it is.
+        if !matches!(
+            outcome.status,
+            StitchStatus::Unchanged | StitchStatus::NoMatch
+        ) {
+            self.view.follow(outcome, image.height());
+            self.draw_preview()?;
+        }
+        self.poll_preview()
+    }
+
+    fn draw_preview(&mut self) -> Result<(), String> {
+        match (&mut self.capturer, self.stitcher.image()) {
+            (Some(capturer), Some(image)) if self.config.preview => {
+                capturer.update_preview(image, self.view.options(self.config.preview_width))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Reacts to clicks, scrolling and dragging on the preview.
+    fn poll_preview(&mut self) -> Result<(), String> {
+        let (Some(capturer), Some(image)) = (&mut self.capturer, self.stitcher.image()) else {
+            return Ok(());
+        };
+        let events = capturer.take_preview_events()?;
+        let height = image.height();
+        let scrolled = events.scroll_delta.abs() >= f32::EPSILON;
+        if let Some(drag) = events.crop_drag {
+            self.view.drag_crop(height, drag);
+        }
+        if !events.toggle_zoom && !scrolled && events.crop_drag.is_none() {
+            return Ok(());
+        }
+        if events.toggle_zoom {
+            self.view.zoomed = !self.view.zoomed;
+        }
+        if scrolled {
+            self.view
+                .scroll(events.scroll_delta, capturer.preview_rows(), height);
+        }
+        if events.dragging_crop && scrolled {
+            let options = self.view.options(self.config.preview_width);
+            if let Some(drag) = capturer.refresh_crop_drag(image, options) {
+                self.view.drag_crop(height, drag);
+            }
+        }
+        self.draw_preview()
+    }
+
+    /// Runs a task on another thread and keeps the preview responsive meanwhile.
+    fn wait_for<T: Send + 'static>(
+        &mut self,
+        task: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, String> {
+        let task = thread::spawn(task);
+        while !task.is_finished() {
+            thread::sleep(PREVIEW_UI_TICK);
+            self.poll_preview()?;
+        }
+        task.join()
+            .map_err(|_| "worker thread panicked".to_string())
+    }
+
+    fn capture_with_grim(&mut self, rect: Rect) -> Result<Image, String> {
+        self.wait_for(move || grim_capture(rect))?
+    }
+
+    fn finish(mut self, output: &OutputTarget) -> Result<(), String> {
+        if let Some(stream) = &mut self.stream {
+            let result = stream.finish(&self.stitcher);
+            if let Err(error) = result {
+                eprintln!("error: {error}");
+            }
+        }
+        let (frames, stitched) = (self.stitcher.frames(), self.stitcher.accepted());
+        let image = self
+            .stitcher
+            .into_image()
+            .ok_or_else(|| "no frames captured".to_string())?;
+        eprintln!(
+            "frames={frames} stitched={stitched} height={}",
+            image.height()
+        );
+        // The overlays are of no use any more, and encoding may take a moment.
+        self.capturer = None;
+        let image = crop_image_vertical(image, self.view.crop_top, self.view.crop_bottom);
+        let start = Instant::now();
+        let png = encode_png(&image).map_err(|error| format!("failed to encode PNG: {error}"))?;
+        write_output(&png, output)?;
+        self.timing.write_png = start.elapsed();
+        let start = Instant::now();
+        post_process(self.config, output, &image, png)?;
+        self.timing.post_process = start.elapsed();
+        if self.config.debug_timing {
+            print_timing(&self.timing);
+        }
+        Ok(())
+    }
+}
+
+/// Writes captured frames and what became of them for finding stitch errors.
+struct DebugLog {
+    dir: PathBuf,
+    log: File,
+    index: usize,
+}
+
+impl DebugLog {
+    fn new(dir: &Path) -> Result<Self, String> {
+        fs::create_dir_all(dir)
+            .map_err(|error| format!("failed to create {}: {error}", dir.display()))?;
+        let path = dir.join("stitch.log");
+        let log = File::create(&path)
+            .map_err(|error| format!("failed to create {}: {error}", path.display()))?;
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            log,
+            index: 0,
+        })
+    }
+
+    fn save_frame(&mut self, frame: &Image) -> Result<(), String> {
+        self.index += 1;
+        write_png_atomic(
+            frame,
+            &self.dir.join(format!("capture_{:05}.png", self.index)),
         )
-    })
+    }
+
+    fn write(&mut self, outcome: StitchResult, height: u32) -> Result<(), String> {
+        writeln!(
+            self.log,
+            "{:05} {:?} position={} added={} height={height}",
+            self.index, outcome.status, outcome.position, outcome.added
+        )
+        .map_err(|error| format!("failed to write stitch log: {error}"))
+    }
+}
+
+/// Region from the command line or from slurp. None if the user cancelled.
+fn select_region(config: &Config) -> Result<Option<Rect>, String> {
+    let geometry = match &config.geometry {
+        Some(geometry) => geometry.clone(),
+        None => run_slurp()?,
+    };
+    if geometry.trim().is_empty() {
+        return Ok(None);
+    }
+    Rect::parse(&geometry).map(Some)
+}
+
+fn overlay_config(config: &Config, border: bool) -> OverlayConfig {
+    OverlayConfig {
+        enabled: border,
+        color: config.border_color,
+        preview: PreviewConfig {
+            enabled: config.preview,
+            width: config.preview_width,
+        },
+    }
 }
 
 fn run_frame_backend(config: &Config, output: &OutputTarget) -> Result<(), String> {
-    let geometry = match &config.geometry {
-        Some(geometry) => geometry.clone(),
-        None => run_slurp()?,
-    };
-    if geometry.trim().is_empty() {
+    let Some(rect) = select_region(config)? else {
         return Ok(());
-    }
-    let rect = Rect::parse(&geometry)?;
-    let mut capturer = FrameCapturer::new(
-        rect,
-        config.fps,
-        OverlayConfig {
-            enabled: config.show_border,
-            color: config.border_color,
-            preview: PreviewConfig {
-                enabled: config.preview,
-                width: config.preview_width,
-            },
-        },
-    )?;
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_wake = spawn_stop_controller(stop.clone(), config)?;
-    let mut timing = TimingStats::default();
-    let mut preview_view = PreviewView::default();
-    let mut stream = config
-        .stream
-        .clone()
-        .map(|dir| StreamWriter::new(dir, config.stream_keep_frames, config.stream_every))
-        .transpose()?;
-    let image = capture_and_stitch(
-        &mut capturer,
-        stop,
-        &stop_wake,
-        config.debug_dir.as_deref(),
-        config.preview,
-        config.preview_width,
-        &mut preview_view,
-        stream.as_mut(),
-        config.debug_timing.then_some(&mut timing),
-    )?;
-    let image = crop_image_vertical(image, preview_view.crop_top, preview_view.crop_bottom)?;
-    let write_start = Instant::now();
-    write_png(&image, output)?;
-    timing.write_png = write_start.elapsed();
-    let post_start = Instant::now();
-    post_process(config, output, &image)?;
-    timing.post_process = post_start.elapsed();
-    if config.debug_timing {
-        print_timing(&timing);
-    }
-    Ok(())
+    };
+    let capturer = FrameCapturer::new(rect, overlay_config(config, config.show_border))?;
+    capturer.require_screencopy()?;
+    let mut session = Session::new(config, Some(capturer))?;
+    let stop = Stop::new(config)?;
+    let result = session.record(&stop, |session| match &mut session.capturer {
+        Some(capturer) => capturer.capture_frame(|| stop.requested(), &stop.wake),
+        None => Ok(None),
+    });
+    session.salvage(result, ())?;
+    session.finish(output)
 }
 
 fn run_grim_backend(config: &Config, output: &OutputTarget) -> Result<(), String> {
-    let geometry = match &config.geometry {
-        Some(geometry) => geometry.clone(),
-        None => run_slurp()?,
+    let Some(rect) = select_region(config)? else {
+        return Ok(());
     };
-    if geometry.trim().is_empty() {
-        return Ok(());
-    }
-    let base_rect = Rect::parse(&geometry)?;
-    let mut overlay =
-        if config.preview || (config.grim_mode == GrimMode::Auto && config.show_border) {
-            let overlay = FrameCapturer::new(
-                base_rect,
-                0,
-                OverlayConfig {
-                    enabled: config.grim_mode == GrimMode::Auto && config.show_border,
-                    color: config.border_color,
-                    preview: PreviewConfig {
-                        enabled: config.preview,
-                        width: config.preview_width,
-                    },
-                },
-            )?;
-            thread::sleep(Duration::from_millis(50));
-            Some(overlay)
-        } else {
-            None
-        };
-    let mut stitcher = Stitcher::new();
-    let mut preview_view = PreviewView::default();
-    let mut stream = config
-        .stream
-        .clone()
-        .map(|dir| StreamWriter::new(dir, config.stream_keep_frames, config.stream_every))
-        .transpose()?;
-    let first = grim_capture_with_preview_events(
-        geometry.clone(),
-        overlay.as_mut(),
-        &stitcher,
-        config.preview,
-        config.preview_width,
-        &mut preview_view,
-    )?;
-    stitcher.push_frame(first);
-    write_stream_update(stream.as_mut(), &stitcher)?;
-    if config.preview {
-        update_preview(
-            overlay.as_mut(),
-            &stitcher,
-            config.preview_width,
-            &mut preview_view,
-        )?;
-        handle_preview_events(
-            overlay.as_mut(),
-            &stitcher,
-            config.preview_width,
-            &mut preview_view,
-        )?;
-    }
-
-    if config.grim_mode == GrimMode::Auto {
-        let stop = Arc::new(AtomicBool::new(false));
-        let _stop_wake = spawn_stop_controller(stop.clone(), config)?;
-        let frame_interval = Duration::from_secs_f64(1.0 / config.fps as f64);
-        while !stop.load(Ordering::SeqCst) {
-            let started = Instant::now();
-            let frame = grim_capture_with_preview_events(
-                geometry.clone(),
-                overlay.as_mut(),
-                &stitcher,
-                config.preview,
-                config.preview_width,
-                &mut preview_view,
-            )?;
-            let outcome = stitcher.push_frame_result(frame);
-            let accepted = outcome.accepted();
-            if config.preview {
-                sync_preview_view(&mut preview_view, &stitcher, outcome, config.preview_width);
-            }
-            if accepted {
-                write_stream_update(stream.as_mut(), &stitcher)?;
-            }
-            if config.preview {
-                update_preview(
-                    overlay.as_mut(),
-                    &stitcher,
-                    config.preview_width,
-                    &mut preview_view,
-                )?;
-                handle_preview_events(
-                    overlay.as_mut(),
-                    &stitcher,
-                    config.preview_width,
-                    &mut preview_view,
-                )?;
-            }
-            let elapsed = started.elapsed();
-            if elapsed < frame_interval {
-                sleep_with_preview_events(
-                    frame_interval - elapsed,
-                    &stop,
-                    overlay.as_mut(),
-                    &stitcher,
-                    config.preview,
-                    config.preview_width,
-                    &mut preview_view,
-                )?;
-            }
-        }
-
-        let image = stitcher
-            .full
-            .ok_or_else(|| "no frames captured from grim".to_string())?;
-        let image = crop_image_vertical(image, preview_view.crop_top, preview_view.crop_bottom)?;
-        write_png(&image, output)?;
-        post_process(config, output, &image)?;
-        return Ok(());
-    }
-
-    let action_rx = if config.control == ControlMode::Stdin {
-        Some(spawn_grim_stdin_action_controller())
+    let border = config.show_border && config.grim_mode == GrimMode::Auto;
+    let capturer = if border || config.preview {
+        let capturer = FrameCapturer::new(rect, overlay_config(config, border))?;
+        thread::sleep(Duration::from_millis(50));
+        Some(capturer)
     } else {
         None
     };
-    let menu_cmd = if config.control == ControlMode::Menu {
-        Some(resolve_menu_cmd(config.menu_cmd.as_deref())?)
-    } else {
-        None
-    };
-
-    loop {
-        let action = if let Some(rx) = &action_rx {
-            wait_for_grim_action(
-                rx,
-                overlay.as_mut(),
-                &stitcher,
-                config.preview,
-                config.preview_width,
-                &mut preview_view,
-            )?
-        } else if let Some(menu_cmd) = &menu_cmd {
-            wait_for_grim_menu_action(
-                menu_cmd.clone(),
-                overlay.as_mut(),
-                &stitcher,
-                config.preview,
-                config.preview_width,
-                &mut preview_view,
-            )?
-        } else {
-            None
-        };
-        match action {
-            Some(GrimAction::Next) => {}
-            Some(GrimAction::Finish) | None => break,
-            Some(GrimAction::Abort) => return Ok(()),
+    let mut session = Session::new(config, capturer)?;
+    match config.grim_mode {
+        GrimMode::Auto => {
+            let stop = Stop::new(config)?;
+            let result = session.record(&stop, |session| session.capture_with_grim(rect).map(Some));
+            session.salvage(result, ())?;
         }
-
-        let selected = run_slurp()?;
-        if selected.trim().is_empty() {
-            continue;
-        }
-        let selected_rect = Rect::parse(&selected)?;
-        let next_rect = if config.grim_fixed_width {
-            Rect {
-                x: base_rect.x,
-                y: selected_rect.y,
-                width: base_rect.width,
-                height: selected_rect.height,
-            }
-        } else {
-            selected_rect
-        };
-        let next_geometry = format!(
-            "{},{} {}x{}",
-            next_rect.x, next_rect.y, next_rect.width, next_rect.height
-        );
-        let frame = grim_capture_with_preview_events(
-            next_geometry,
-            overlay.as_mut(),
-            &stitcher,
-            config.preview,
-            config.preview_width,
-            &mut preview_view,
-        )?;
-        if config.grim_mode == GrimMode::Manual && !config.grim_dedup {
-            stitcher.append_without_dedup(frame);
-            write_stream_update(stream.as_mut(), &stitcher)?;
-            if config.preview {
-                force_preview_to_bottom(&mut preview_view, &stitcher, next_rect.height as u32);
-                update_preview(
-                    overlay.as_mut(),
-                    &stitcher,
-                    config.preview_width,
-                    &mut preview_view,
-                )?;
-                handle_preview_events(
-                    overlay.as_mut(),
-                    &stitcher,
-                    config.preview_width,
-                    &mut preview_view,
-                )?;
-            }
-        } else if config.grim_mode == GrimMode::Manual && !config.grim_fixed_width {
-            if stitcher.push_frame_keep_widths(frame) {
-                write_stream_update(stream.as_mut(), &stitcher)?;
-            }
-            if config.preview {
-                force_preview_to_bottom(&mut preview_view, &stitcher, next_rect.height as u32);
-                update_preview(
-                    overlay.as_mut(),
-                    &stitcher,
-                    config.preview_width,
-                    &mut preview_view,
-                )?;
-                handle_preview_events(
-                    overlay.as_mut(),
-                    &stitcher,
-                    config.preview_width,
-                    &mut preview_view,
-                )?;
-            }
-        } else {
-            if stitcher.push_frame(frame) {
-                write_stream_update(stream.as_mut(), &stitcher)?;
-            }
-            if config.preview {
-                force_preview_to_bottom(&mut preview_view, &stitcher, next_rect.height as u32);
-                update_preview(
-                    overlay.as_mut(),
-                    &stitcher,
-                    config.preview_width,
-                    &mut preview_view,
-                )?;
-                handle_preview_events(
-                    overlay.as_mut(),
-                    &stitcher,
-                    config.preview_width,
-                    &mut preview_view,
-                )?;
+        GrimMode::Manual => {
+            let result = capture_selections(&mut session, rect);
+            if !session.salvage(result, true)? {
+                return Ok(());
             }
         }
     }
-
-    let image = stitcher
-        .full
-        .ok_or_else(|| "no frames captured from grim".to_string())?;
-    let image = crop_image_vertical(image, preview_view.crop_top, preview_view.crop_bottom)?;
-    write_png(&image, output)?;
-    post_process(config, output, &image)?;
-    Ok(())
+    session.finish(output)
 }
 
-fn grim_capture(geometry: &str) -> Result<Image, String> {
+/// Captures one selected region after the other. False if the user aborted.
+fn capture_selections(session: &mut Session, first: Rect) -> Result<bool, String> {
+    let config = session.config;
+    let menu_cmd = match config.control {
+        ControlMode::Stdin => None,
+        ControlMode::Menu => Some(resolve_menu_cmd(config.menu_cmd.as_deref())?),
+    };
+    let mut rect = first;
+    loop {
+        let frame = session.capture_with_grim(rect)?;
+        let outcome = if config.grim_dedup {
+            session.stitcher.push_selection(frame)
+        } else {
+            session.stitcher.append_whole(frame)
+        };
+        session.publish(outcome)?;
+
+        rect = loop {
+            let menu_cmd = menu_cmd.clone();
+            let action = session.wait_for(move || match menu_cmd {
+                Some(menu_cmd) => menu_select_grim_action(&menu_cmd),
+                None => Ok(read_grim_action()),
+            })??;
+            match action {
+                GrimAction::Next => {}
+                GrimAction::Finish => return Ok(true),
+                GrimAction::Abort => return Ok(false),
+            }
+            let selected = run_slurp()?;
+            if !selected.is_empty() {
+                break Rect::parse(&selected)?;
+            }
+        };
+        if config.grim_fixed_width {
+            rect.x = first.x;
+            rect.width = first.width;
+        }
+    }
+}
+
+fn grim_capture(rect: Rect) -> Result<Image, String> {
+    // PPM saves compressing and decompressing every frame.
     let output = Command::new("grim")
-        .arg("-g")
-        .arg(geometry)
-        .arg("-t")
-        .arg("png")
+        .args(["-t", "ppm", "-g"])
+        .arg(rect.to_string())
         .arg("-")
         .output()
         .map_err(|error| format!("failed to start grim: {error}"))?;
     if !output.status.success() {
         return Err("grim failed to capture image".to_string());
     }
-    let image = image::load_from_memory(&output.stdout)
-        .map_err(|error| format!("failed to decode grim PNG: {error}"))?
-        .to_rgba8();
-    Ok(image)
-}
-
-fn grim_capture_with_preview_events(
-    geometry: String,
-    mut capturer: Option<&mut FrameCapturer>,
-    stitcher: &Stitcher,
-    preview: bool,
-    preview_width: u32,
-    preview_view: &mut PreviewView,
-) -> Result<Image, String> {
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let _ = tx.send(grim_capture(&geometry));
-    });
-
-    loop {
-        match rx.recv_timeout(PREVIEW_UI_TICK) {
-            Ok(result) => return result,
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err("grim capture thread disconnected".to_string());
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if preview {
-                    handle_preview_events(
-                        capturer.as_deref_mut(),
-                        stitcher,
-                        preview_width,
-                        preview_view,
-                    )?;
-                }
-            }
-        }
-    }
+    let image = image::load_from_memory_with_format(&output.stdout, ImageFormat::Pnm)
+        .map_err(|error| format!("failed to decode grim image: {error}"))?;
+    Ok(image.to_rgba8())
 }
 
 fn run_slurp() -> Result<String, String> {
@@ -927,164 +956,72 @@ fn run_slurp() -> Result<String, String> {
         .map_err(|_| "slurp returned invalid UTF-8".to_string())
 }
 
-fn spawn_stop_controller(stop: Arc<AtomicBool>, config: &Config) -> Result<UnixStream, String> {
-    let (read_end, mut write_end) = UnixStream::pair()
-        .map_err(|error| format!("failed to create stop wake socket: {error}"))?;
-    let control = config.control;
-    let menu_cmd = if control == ControlMode::Menu {
-        Some(resolve_menu_cmd(config.menu_cmd.as_deref())?)
-    } else {
-        None
-    };
-    thread::spawn(move || {
-        match control {
-            ControlMode::Stdin => {
-                eprintln!("Press Enter to stop capturing.");
-                let mut line = String::new();
-                let _ = io::stdin().read_line(&mut line);
-            }
-            ControlMode::Menu => {
-                let menu_cmd = menu_cmd.expect("menu command was resolved");
-                loop {
-                    match menu_select_stop(menu_cmd.as_str()) {
-                        Ok(true) => break,
-                        Ok(false) => thread::sleep(Duration::from_millis(100)),
-                        Err(error) => {
-                            eprintln!("error: {error}");
-                            return;
-                        }
+/// Set once the user asks to stop capturing.
+struct Stop {
+    flag: Arc<AtomicBool>,
+    /// Becomes readable at the same moment, to interrupt waiting for a frame.
+    wake: UnixStream,
+}
+
+impl Stop {
+    /// Starts waiting for the user on another thread.
+    fn new(config: &Config) -> Result<Self, String> {
+        let (wake, mut write_end) = UnixStream::pair()
+            .map_err(|error| format!("failed to create stop wake socket: {error}"))?;
+        let menu_cmd = match config.control {
+            ControlMode::Stdin => None,
+            ControlMode::Menu => Some(resolve_menu_cmd(config.menu_cmd.as_deref())?),
+        };
+        let flag = Arc::new(AtomicBool::new(false));
+        let stop = Self {
+            flag: flag.clone(),
+            wake,
+        };
+        thread::spawn(move || {
+            match menu_cmd {
+                None => {
+                    eprintln!("Press Enter to stop capturing.");
+                    let _ = io::stdin().read_line(&mut String::new());
+                }
+                Some(menu_cmd) => {
+                    // Without a menu, nothing could stop the capture.
+                    if let Err(error) = wait_for_stop_menu(&menu_cmd) {
+                        eprintln!("error: {error}");
                     }
                 }
             }
-        }
-        stop.store(true, Ordering::SeqCst);
-        let _ = write_end.write_all(&[1]);
-    });
-    Ok(read_end)
-}
+            flag.store(true, Ordering::SeqCst);
+            let _ = write_end.write_all(&[1]);
+        });
+        Ok(stop)
+    }
 
-fn spawn_grim_stdin_action_controller() -> mpsc::Receiver<GrimAction> {
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        loop {
-            eprintln!(
-                "Press Enter to capture next, 'f' then Enter to finish, 'q' then Enter to abort."
-            );
-            let mut input = String::new();
-            let Ok(bytes) = io::stdin().read_line(&mut input) else {
-                let _ = tx.send(GrimAction::Finish);
-                break;
-            };
-            let action = if bytes == 0 {
-                GrimAction::Finish
-            } else {
-                match input.trim() {
-                    "f" | "finish" => GrimAction::Finish,
-                    "q" | "abort" => GrimAction::Abort,
-                    _ => GrimAction::Next,
-                }
-            };
-            let done = !matches!(action, GrimAction::Next);
-            if tx.send(action).is_err() || done {
-                break;
-            }
-        }
-    });
-    rx
-}
-
-fn wait_for_grim_action(
-    rx: &mpsc::Receiver<GrimAction>,
-    mut capturer: Option<&mut FrameCapturer>,
-    stitcher: &Stitcher,
-    preview: bool,
-    preview_width: u32,
-    preview_view: &mut PreviewView,
-) -> Result<Option<GrimAction>, String> {
-    loop {
-        match rx.recv_timeout(PREVIEW_UI_TICK) {
-            Ok(action) => return Ok(Some(action)),
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if preview {
-                    handle_preview_events(
-                        capturer.as_deref_mut(),
-                        stitcher,
-                        preview_width,
-                        preview_view,
-                    )?;
-                }
-            }
-        }
+    fn requested(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
     }
 }
 
-fn wait_for_grim_menu_action(
-    menu_cmd: String,
-    mut capturer: Option<&mut FrameCapturer>,
-    stitcher: &Stitcher,
-    preview: bool,
-    preview_width: u32,
-    preview_view: &mut PreviewView,
-) -> Result<Option<GrimAction>, String> {
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let _ = tx.send(menu_select_grim_action(&menu_cmd));
-    });
-    loop {
-        match rx.recv_timeout(PREVIEW_UI_TICK) {
-            Ok(result) => return result,
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if preview {
-                    handle_preview_events(
-                        capturer.as_deref_mut(),
-                        stitcher,
-                        preview_width,
-                        preview_view,
-                    )?;
-                }
-            }
-        }
+fn read_grim_action() -> GrimAction {
+    eprintln!("Press Enter to capture next, 'f' then Enter to finish, 'q' then Enter to abort.");
+    let mut input = String::new();
+    match io::stdin().read_line(&mut input) {
+        Ok(bytes) if bytes > 0 => match input.trim() {
+            "f" | "finish" => GrimAction::Finish,
+            "q" | "abort" => GrimAction::Abort,
+            _ => GrimAction::Next,
+        },
+        _ => GrimAction::Finish,
     }
 }
 
-fn sleep_with_preview_events(
-    duration: Duration,
-    stop: &AtomicBool,
-    mut capturer: Option<&mut FrameCapturer>,
-    stitcher: &Stitcher,
-    preview: bool,
-    preview_width: u32,
-    preview_view: &mut PreviewView,
-) -> Result<(), String> {
-    let step = PREVIEW_UI_TICK;
-    let mut slept = Duration::ZERO;
-    while slept < duration && !stop.load(Ordering::SeqCst) {
-        let delay = (duration - slept).min(step);
-        thread::sleep(delay);
-        slept += delay;
-        if preview {
-            handle_preview_events(
-                capturer.as_deref_mut(),
-                stitcher,
-                preview_width,
-                preview_view,
-            )?;
-        }
+fn crop_image_vertical(image: Image, top: u32, bottom: u32) -> Image {
+    if top == 0 && bottom == 0 {
+        return image;
     }
-    Ok(())
-}
-
-fn crop_image_vertical(image: Image, top: u32, bottom: u32) -> Result<Image, String> {
     let height = image.height();
     let top = top.min(height.saturating_sub(1));
     let bottom = bottom.min(height.saturating_sub(top + 1));
-    let new_height = height.saturating_sub(top).saturating_sub(bottom);
-    if top == 0 && bottom == 0 {
-        return Ok(image);
-    }
-    Ok(imageops::crop_imm(&image, 0, top, image.width(), new_height).to_image())
+    imageops::crop_imm(&image, 0, top, image.width(), height - top - bottom).to_image()
 }
 
 fn resolve_menu_cmd(menu_cmd: Option<&str>) -> Result<String, String> {
@@ -1105,13 +1042,28 @@ fn resolve_menu_cmd(menu_cmd: Option<&str>) -> Result<String, String> {
     Err("no menu command found for --control menu".to_string())
 }
 
-fn menu_select_stop(menu_cmd: &str) -> Result<bool, String> {
+/// Shows the stop menu until its entry is chosen; dismissing it opens it again.
+fn wait_for_stop_menu(menu_cmd: &str) -> Result<(), String> {
     let ui = ui_text();
-    let choice = menu_select(menu_cmd, ui.recording, &[ui.stop], true)?;
-    Ok(choice.as_deref() == Some(ui.stop))
+    let mut failures = 0;
+    while failures < STOP_MENU_ATTEMPTS {
+        let start = Instant::now();
+        let choice = menu_select(menu_cmd, ui.recording, &[ui.stop], true)?;
+        if choice.as_deref() == Some(ui.stop) {
+            return Ok(());
+        }
+        // Nobody dismisses a menu that fast, so it did not even open.
+        failures = if start.elapsed() < Duration::from_millis(200) {
+            failures + 1
+        } else {
+            0
+        };
+        thread::sleep(Duration::from_millis(100));
+    }
+    Err(format!("menu command '{menu_cmd}' keeps failing"))
 }
 
-fn menu_select_grim_action(menu_cmd: &str) -> Result<Option<GrimAction>, String> {
+fn menu_select_grim_action(menu_cmd: &str) -> Result<GrimAction, String> {
     let ui = ui_text();
     let choice = menu_select(
         menu_cmd,
@@ -1120,10 +1072,9 @@ fn menu_select_grim_action(menu_cmd: &str) -> Result<Option<GrimAction>, String>
         false,
     )?;
     Ok(match choice.as_deref() {
-        Some(value) if value == ui.capture_next => Some(GrimAction::Next),
-        Some(value) if value == ui.finish => Some(GrimAction::Finish),
-        Some(value) if value == ui.abort => Some(GrimAction::Abort),
-        _ => None,
+        Some(value) if value == ui.capture_next => GrimAction::Next,
+        Some(value) if value == ui.abort => GrimAction::Abort,
+        _ => GrimAction::Finish,
     })
 }
 
@@ -1209,13 +1160,16 @@ fn menu_select(
         .spawn()
         .map_err(|error| format!("failed to start menu command '{menu_cmd}': {error}"))?;
     if let Some(stdin) = child.stdin.as_mut() {
-        stdin
-            .write_all(input.as_bytes())
-            .map_err(|error| format!("failed to write menu input: {error}"))?;
+        // A menu may exit without reading this; its exit status tells more.
+        let _ = stdin.write_all(input.as_bytes());
     }
     let output = child
         .wait_with_output()
         .map_err(|error| format!("failed to read menu output: {error}"))?;
+    // How a shell reports a command that is missing or not executable.
+    if let Some(126 | 127) = output.status.code() {
+        return Err(format!("failed to start menu command '{menu_cmd}'"));
+    }
     if !output.status.success() {
         return Ok(None);
     }
@@ -1225,342 +1179,6 @@ fn menu_select(
     } else {
         Ok(Some(choice))
     }
-}
-
-fn capture_and_stitch(
-    capturer: &mut FrameCapturer,
-    stop: Arc<AtomicBool>,
-    stop_wake: &UnixStream,
-    debug_dir: Option<&Path>,
-    preview: bool,
-    preview_width: u32,
-    preview_view: &mut PreviewView,
-    mut stream: Option<&mut StreamWriter>,
-    mut timing: Option<&mut TimingStats>,
-) -> Result<Image, String> {
-    let mut stitcher = Stitcher::new();
-    let mut frame_index = 0usize;
-
-    if let Some(dir) = debug_dir {
-        fs::create_dir_all(dir)
-            .map_err(|error| format!("failed to create {}: {error}", dir.display()))?;
-    }
-
-    loop {
-        if stop.load(Ordering::SeqCst) {
-            break;
-        }
-        let capture_start = Instant::now();
-        let captured = capturer
-            .capture_frame_interruptible(|| stop.load(Ordering::SeqCst), Some(stop_wake))?;
-        if let Some(timing) = timing.as_deref_mut() {
-            timing.capture += capture_start.elapsed();
-        }
-        match captured {
-            Some(frame) => {
-                frame_index += 1;
-                if let Some(dir) = debug_dir {
-                    let path = dir.join(format!("capture_{frame_index:05}.png"));
-                    let _ = frame.save(path);
-                }
-                let stitch_start = Instant::now();
-                let outcome = stitcher.push_frame_result(frame);
-                let accepted = outcome.accepted();
-                if let Some(timing) = timing.as_deref_mut() {
-                    timing.stitch += stitch_start.elapsed();
-                }
-                if preview {
-                    sync_preview_view(preview_view, &stitcher, outcome, preview_width);
-                }
-                if accepted {
-                    write_stream_update(stream.as_deref_mut(), &stitcher)?;
-                    if let Some(dir) = debug_dir {
-                        if let Some(full) = &stitcher.full {
-                            let path = dir.join(format!("accepted_{frame_index:05}.png"));
-                            let _ = full.save(path);
-                        }
-                    }
-                }
-                if preview {
-                    update_preview(Some(capturer), &stitcher, preview_width, preview_view)?;
-                    handle_preview_events(Some(capturer), &stitcher, preview_width, preview_view)?;
-                }
-                if capturer.fps() > 0 {
-                    sleep_with_preview_events(
-                        Duration::from_nanos(1_000_000_000 / capturer.fps() as u64),
-                        &stop,
-                        Some(capturer),
-                        &stitcher,
-                        preview,
-                        preview_width,
-                        preview_view,
-                    )?;
-                }
-            }
-            None => break,
-        }
-    }
-
-    let image = stitcher
-        .full
-        .ok_or_else(|| "no frames received from Wayland screencopy".to_string())?;
-    eprintln!(
-        "frames={} stitched={} height={}",
-        stitcher.frames,
-        stitcher.accepted,
-        image.height()
-    );
-    Ok(image)
-}
-
-fn update_preview(
-    capturer: Option<&mut FrameCapturer>,
-    stitcher: &Stitcher,
-    preview_width: u32,
-    view: &mut PreviewView,
-) -> Result<(), String> {
-    if let (Some(capturer), Some(image)) = (capturer, stitcher.full.as_ref()) {
-        sync_crop_with_image_height(view, image.height());
-        capturer.update_preview(
-            image,
-            PreviewOptions {
-                width: preview_width,
-                zoomed: view.zoomed,
-                source_pos: view.scrub_pos,
-                frame_len: if view.following { view.frame_len } else { 0 },
-                edge: if view.following {
-                    preview_edge(view.edge)
-                } else {
-                    PreviewEdge::None
-                },
-                capture_pos: view.capture_pos,
-                capture_len: view.capture_len,
-                crop_enabled: view.crop_enabled,
-                crop_top: view.crop_top,
-                crop_bottom: view.crop_bottom,
-            },
-        )?;
-    }
-    Ok(())
-}
-
-fn write_stream_update(
-    stream: Option<&mut StreamWriter>,
-    stitcher: &Stitcher,
-) -> Result<(), String> {
-    if let (Some(stream), Some(image)) = (stream, stitcher.full.as_ref()) {
-        stream.write_update(image, stitcher.frames, stitcher.accepted)?;
-    }
-    Ok(())
-}
-
-fn handle_preview_events(
-    capturer: Option<&mut FrameCapturer>,
-    stitcher: &Stitcher,
-    preview_width: u32,
-    view: &mut PreviewView,
-) -> Result<(), String> {
-    let (Some(capturer), Some(image)) = (capturer, stitcher.full.as_ref()) else {
-        return Ok(());
-    };
-    let events = capturer.take_preview_events()?;
-    sync_crop_with_image_height(view, image.height());
-    if let Some(drag) = events.crop_drag.filter(|_| view.crop_enabled) {
-        apply_crop_drag(view, image.height(), drag);
-    }
-    if !events.toggle_zoom && events.scroll_delta.abs() < f32::EPSILON && events.crop_drag.is_none()
-    {
-        return Ok(());
-    }
-    if events.toggle_zoom {
-        view.zoomed = !view.zoomed;
-        view.scrub_pos = view.scrub_pos.min(image.height().saturating_sub(1));
-    }
-    let amount = preview_scroll_amount(
-        events.scroll_delta,
-        image,
-        preview_width,
-        view.zoomed,
-        view.capture_len,
-    );
-    if events.scroll_delta < 0.0 {
-        view.scrub_pos = view.scrub_pos.saturating_sub(amount);
-        view.following = false;
-    } else if events.scroll_delta > 0.0 {
-        view.scrub_pos = view.scrub_pos.saturating_add(amount);
-        view.scrub_pos = view.scrub_pos.min(image.height().saturating_sub(1));
-        view.following = false;
-    }
-    if events.dragging_crop && view.crop_enabled && events.scroll_delta.abs() >= f32::EPSILON {
-        let options = preview_options(preview_width, view);
-        if let Some(drag) = capturer.refresh_crop_drag(image, options) {
-            apply_crop_drag(view, image.height(), drag);
-        }
-    }
-    capturer.update_preview(image, preview_options(preview_width, view))?;
-    Ok(())
-}
-
-fn apply_crop_drag(view: &mut PreviewView, image_height: u32, drag: capture::PreviewCropDrag) {
-    match drag.edge {
-        PreviewCropEdge::Top => {
-            view.crop_top = drag
-                .source_y
-                .min(image_height.saturating_sub(view.crop_bottom + 1));
-        }
-        PreviewCropEdge::Bottom => {
-            let bottom_source = drag
-                .source_y
-                .max(view.crop_top.saturating_add(1))
-                .min(image_height);
-            view.crop_bottom = image_height.saturating_sub(bottom_source);
-        }
-    }
-}
-
-fn preview_options(preview_width: u32, view: &PreviewView) -> PreviewOptions {
-    PreviewOptions {
-        width: preview_width,
-        zoomed: view.zoomed,
-        source_pos: view.scrub_pos,
-        frame_len: if view.following { view.frame_len } else { 0 },
-        edge: if view.following {
-            preview_edge(view.edge)
-        } else {
-            PreviewEdge::None
-        },
-        capture_pos: view.capture_pos,
-        capture_len: view.capture_len,
-        crop_enabled: view.crop_enabled,
-        crop_top: view.crop_top,
-        crop_bottom: view.crop_bottom,
-    }
-}
-
-fn sync_crop_with_image_height(view: &mut PreviewView, image_height: u32) {
-    if image_height == 0 {
-        view.crop_top = 0;
-        view.crop_bottom = 0;
-        view.crop_image_height = 0;
-        return;
-    }
-    if view.crop_image_height > 0 && image_height > view.crop_image_height && view.crop_bottom > 0 {
-        view.crop_bottom = view
-            .crop_bottom
-            .saturating_add(image_height - view.crop_image_height);
-    }
-    view.crop_top = view.crop_top.min(image_height.saturating_sub(1));
-    view.crop_bottom = view
-        .crop_bottom
-        .min(image_height.saturating_sub(view.crop_top + 1));
-    view.crop_image_height = image_height;
-}
-
-fn sync_preview_view(
-    view: &mut PreviewView,
-    stitcher: &Stitcher,
-    outcome: StitchResult,
-    _preview_width: u32,
-) {
-    let accepted_or_seen = matches!(
-        outcome.status,
-        StitchStatus::FirstFrame | StitchStatus::Appended
-    );
-    let stable_no_progress = outcome.status == StitchStatus::NoProgress && outcome.edge.is_none();
-    let should_follow = matches!(
-        outcome.status,
-        StitchStatus::FirstFrame | StitchStatus::Appended
-    );
-    if outcome.status == StitchStatus::FirstFrame {
-        view.capture_pos = 0;
-        view.capture_len = outcome.frame_len;
-    } else if accepted_or_seen || stable_no_progress {
-        view.capture_pos =
-            if outcome.status == StitchStatus::Appended && outcome.edge == Some(Edge::Start) {
-                0
-            } else {
-                outcome.position.max(0) as u32
-            };
-        view.capture_len = outcome.frame_len;
-    }
-    if !view.following && should_follow {
-        view.following = true;
-        view.scrub_pos = view.capture_pos;
-        view.frame_len = outcome.frame_len;
-        view.edge = outcome.edge;
-        return;
-    }
-    if !view.following {
-        if outcome.edge == Some(Edge::Start) && outcome.added > 0 {
-            view.scrub_pos = view.scrub_pos.saturating_add(outcome.added);
-        }
-        return;
-    }
-    if !should_follow {
-        return;
-    }
-    let Some(full) = stitcher.full.as_ref() else {
-        return;
-    };
-    view.scrub_pos = view.capture_pos.min(full.height().saturating_sub(1));
-    view.frame_len = outcome.frame_len;
-    view.edge = outcome.edge;
-}
-
-fn force_preview_to_bottom(view: &mut PreviewView, stitcher: &Stitcher, frame_len: u32) {
-    let Some(full) = stitcher.full.as_ref() else {
-        return;
-    };
-    view.following = true;
-    view.frame_len = frame_len;
-    view.edge = Some(Edge::End);
-    view.capture_len = 0;
-    view.capture_pos = full.height().saturating_sub(frame_len);
-    view.scrub_pos = view.capture_pos.min(full.height().saturating_sub(1));
-}
-
-fn preview_edge(edge: Option<Edge>) -> PreviewEdge {
-    match edge {
-        Some(Edge::Start) => PreviewEdge::Start,
-        Some(Edge::End) => PreviewEdge::End,
-        None => PreviewEdge::None,
-    }
-}
-
-fn preview_scroll_amount(
-    delta: f32,
-    image: &Image,
-    preview_width: u32,
-    zoomed: bool,
-    capture_len: u32,
-) -> u32 {
-    let base = 24.max(estimated_preview_source_len(image, preview_width, zoomed, capture_len) / 5);
-    let notches = (delta.abs() / 15.0).max(0.6);
-    (notches * base as f32).round() as u32
-}
-
-fn estimated_preview_source_len(
-    image: &Image,
-    preview_width: u32,
-    zoomed: bool,
-    capture_len: u32,
-) -> u32 {
-    if image.width() == 0 || image.height() == 0 {
-        return 1;
-    }
-    let content_width = if zoomed {
-        preview_width.max(240)
-    } else {
-        preview_width.max(1)
-    };
-    let scaled_height =
-        ((image.height() as u64 * content_width as u64) / image.width() as u64).max(1) as u32;
-    let visible_scaled = scaled_height
-        .min(capture_len.saturating_sub(16).max(1))
-        .max(1);
-    ((visible_scaled as u64 * image.height() as u64) / scaled_height as u64)
-        .max(1)
-        .min(image.height() as u64) as u32
 }
 
 fn print_timing(timing: &TimingStats) {
@@ -1574,1243 +1192,252 @@ fn print_timing(timing: &TimingStats) {
     );
 }
 
-impl Stitcher {
-    fn new() -> Self {
-        Self {
-            full: None,
-            full_cols: Vec::new(),
-            last_cols: Vec::new(),
-            last_signature: None,
-            anchor_pos: 0,
-            last_offset: 0,
-            pending_edge: None,
-            growth_edge: None,
-            frames: 0,
-            accepted: 0,
-        }
-    }
-
-    fn push_frame(&mut self, frame: Image) -> bool {
-        self.push_frame_result(frame).accepted()
-    }
-
-    fn push_frame_result(&mut self, frame: Image) -> StitchResult {
-        self.frames += 1;
-        let frame_len = frame.height();
-        let signature = frame_signature(&frame);
-        if self
-            .last_signature
-            .as_ref()
-            .is_some_and(|previous| is_duplicate_signature(previous, &signature))
-        {
-            return StitchResult {
-                status: StitchStatus::NoProgress,
-                added: 0,
-                edge: None,
-                position: self.anchor_pos,
-                frame_len,
-            };
-        }
-        let frame_cols = compute_cols(&frame);
-        let height = frame.height() as i32;
-        let width = frame.width();
-        let min_overlap = effective_min_overlap(height);
-
-        if self.full.is_none() {
-            self.full_cols = frame_cols.clone();
-            self.last_cols = frame_cols;
-            self.last_signature = Some(signature);
-            self.full = Some(frame);
-            self.accepted += 1;
-            return StitchResult {
-                status: StitchStatus::FirstFrame,
-                added: frame_len,
-                edge: None,
-                position: 0,
-                frame_len,
-            };
-        }
-
-        if self.full.as_ref().is_some_and(|full| full.width() != width) {
-            return StitchResult {
-                status: StitchStatus::NoMatch,
-                added: 0,
-                edge: None,
-                position: self.anchor_pos,
-                frame_len,
-            };
-        }
-
-        let offset_match = self.find_offset(&frame_cols, min_overlap);
-        let old_anchor = self.anchor_pos;
-        let predicted_pos = self.anchor_pos + offset_match.pos;
-        let mut pos = predicted_pos;
-
-        if offset_match.diff > 9.0 {
-            if let Some(known) = self.find_known_position(&frame_cols, predicted_pos, min_overlap) {
-                if known.diff <= 9.0 {
-                    pos = known.pos;
-                } else if let Some(edge) =
-                    self.find_edge_position(&frame_cols, predicted_pos, min_overlap)
-                {
-                    if edge.diff <= 9.0 {
-                        pos = edge.pos;
-                    } else {
-                        if let Some(result) = self.try_edge_append_down(
-                            &frame,
-                            &frame_cols,
-                            signature,
-                            old_anchor,
-                            frame_len,
-                            min_overlap,
-                        ) {
-                            return result;
-                        }
-                        return StitchResult {
-                            status: StitchStatus::NoMatch,
-                            added: 0,
-                            edge: None,
-                            position: old_anchor,
-                            frame_len,
-                        };
-                    }
-                } else {
-                    if let Some(result) = self.try_edge_append_down(
-                        &frame,
-                        &frame_cols,
-                        signature,
-                        old_anchor,
-                        frame_len,
-                        min_overlap,
-                    ) {
-                        return result;
-                    }
-                    return StitchResult {
-                        status: StitchStatus::NoMatch,
-                        added: 0,
-                        edge: None,
-                        position: old_anchor,
-                        frame_len,
-                    };
-                }
-            }
-        }
-
-        let full_height = self.full.as_ref().map_or(0, |full| full.height() as i32);
-        let (amount, edge) = overhang_amount(pos, height, full_height);
-        if amount == 0 {
-            if let Some(known) = self.known_overlap_diff(&frame_cols, pos, min_overlap) {
-                if known.diff <= 9.0 {
-                    self.anchor_pos = pos;
-                    self.last_offset = pos - old_anchor;
-                    self.last_cols = frame_cols;
-                    self.last_signature = Some(signature);
-                    self.pending_edge = None;
-                    return StitchResult {
-                        status: StitchStatus::NoProgress,
-                        added: 0,
-                        edge: None,
-                        position: pos,
-                        frame_len,
-                    };
-                }
-            }
-            if let Some(result) = self.try_edge_append_down(
-                &frame,
-                &frame_cols,
-                signature,
-                old_anchor,
-                frame_len,
-                min_overlap,
-            ) {
-                return result;
-            }
-            return StitchResult {
-                status: StitchStatus::NoMatch,
-                added: 0,
-                edge: None,
-                position: old_anchor,
-                frame_len,
-            };
-        }
-        if amount < 15 {
-            self.pending_edge = Some(edge);
-            return StitchResult {
-                status: StitchStatus::NoProgress,
-                added: 0,
-                edge: Some(edge),
-                position: pos,
-                frame_len,
-            };
-        }
-
-        let Some(overlap) = self.known_overlap_diff(&frame_cols, pos, min_overlap) else {
-            return StitchResult {
-                status: StitchStatus::NoMatch,
-                added: 0,
-                edge: None,
-                position: old_anchor,
-                frame_len,
-            };
-        };
-        if overlap.diff > 9.0 || overlap.pos < min_overlap {
-            if let Some(known) = self.find_known_position(&frame_cols, predicted_pos, min_overlap) {
-                if known.diff <= 9.0 {
-                    self.anchor_pos = known.pos;
-                    self.last_offset = known.pos - old_anchor;
-                    self.last_cols = frame_cols;
-                    self.last_signature = Some(signature);
-                    self.pending_edge = None;
-                    return StitchResult {
-                        status: StitchStatus::NoProgress,
-                        added: 0,
-                        edge: None,
-                        position: known.pos,
-                        frame_len,
-                    };
-                }
-            }
-            if let Some(result) = self.try_edge_append_down(
-                &frame,
-                &frame_cols,
-                signature,
-                old_anchor,
-                frame_len,
-                min_overlap,
-            ) {
-                return result;
-            }
-            return StitchResult {
-                status: StitchStatus::NoMatch,
-                added: 0,
-                edge: None,
-                position: old_anchor,
-                frame_len,
-            };
-        }
-
-        if self.pending_edge.is_some_and(|pending| pending != edge) {
-            self.pending_edge = None;
-            return StitchResult {
-                status: StitchStatus::NoMatch,
-                added: 0,
-                edge: None,
-                position: old_anchor,
-                frame_len,
-            };
-        }
-
-        if self.growth_edge.is_some_and(|growth| growth != edge) {
-            let at_boundary = match edge {
-                Edge::Start => pos <= 0,
-                Edge::End => pos + height >= full_height,
-            };
-            if !at_boundary {
-                return StitchResult {
-                    status: StitchStatus::NoMatch,
-                    added: 0,
-                    edge: None,
-                    position: old_anchor,
-                    frame_len,
-                };
-            }
-        }
-
-        if edge == Edge::Start {
-            self.prepend_start(&frame, &frame_cols, amount as u32);
-            self.anchor_pos = pos + amount;
-        } else {
-            self.append_end(&frame, &frame_cols, amount as u32);
-            self.anchor_pos = pos;
-        }
-        self.last_cols = frame_cols;
-        self.last_signature = Some(signature);
-        self.last_offset = pos - old_anchor;
-        self.pending_edge = None;
-        self.growth_edge = Some(edge);
-        self.accepted += 1;
-        StitchResult {
-            status: StitchStatus::Appended,
-            added: amount as u32,
-            edge: Some(edge),
-            position: self.anchor_pos,
-            frame_len,
-        }
-    }
-
-    fn push_frame_keep_widths(&mut self, frame: Image) -> bool {
-        let Some(full) = self.full.as_ref() else {
-            return self.push_frame(frame);
-        };
-        if frame.width() == full.width() {
-            return self.push_frame(frame);
-        }
-        let width = full.width().max(frame.width());
-        if let Some(full) = self.full.take() {
-            self.full = Some(pad_width(&full, width));
-            self.full_cols = self.full.as_ref().map(compute_cols).unwrap_or_default();
-        }
-        self.push_frame(pad_width(&frame, width))
-    }
-
-    fn append_without_dedup(&mut self, frame: Image) {
-        if self.full.is_none() {
-            self.full_cols = compute_cols(&frame);
-            self.last_cols = self.full_cols.clone();
-            self.full = Some(frame);
-            self.frames += 1;
-            self.accepted += 1;
-            return;
-        }
-        let full_width = self.full.as_ref().map_or(frame.width(), ImageBuffer::width);
-        let width = full_width.max(frame.width());
-        if frame.width() != width {
-            let padded = pad_width(&frame, width);
-            self.append_raw(&padded);
-        } else {
-            self.append_raw(&frame);
-        }
-    }
-
-    fn append_raw(&mut self, frame: &Image) {
-        if let Some(full) = self.full.take() {
-            let full = if full.width() == frame.width() {
-                full
-            } else {
-                pad_width(&full, frame.width())
-            };
-            let width = full.width();
-            let old_height = full.height();
-            let new_height = old_height + frame.height();
-            let mut merged = Image::new(width, new_height);
-            let row_bytes = width as usize * 4;
-            let old_bytes = old_height as usize * row_bytes;
-            merged.as_mut()[..old_bytes].copy_from_slice(full.as_raw());
-            merged.as_mut()[old_bytes..].copy_from_slice(frame.as_raw());
-            self.full = Some(merged);
-            self.full_cols = self.full.as_ref().map(compute_cols).unwrap_or_default();
-            self.last_cols = compute_cols(frame);
-            self.frames += 1;
-            self.accepted += 1;
-        }
-    }
-
-    fn find_offset(&self, frame_cols: &[[f32; 3]], min_overlap: i32) -> MatchResult {
-        let max_offset = (self.last_cols.len() as i32 - min_overlap).max(0);
-        let mut best = MatchResult {
-            pos: 0,
-            diff: f32::INFINITY,
-        };
-        for offset in offset_candidates(max_offset, self.last_offset) {
-            let diff = col_diff(&self.last_cols, frame_cols, offset, min_overlap);
-            if diff < best.diff {
-                best = MatchResult { pos: offset, diff };
-            }
-            if best.diff < 0.25 {
-                break;
-            }
-        }
-        best
-    }
-
-    fn known_overlap_diff(
-        &self,
-        frame_cols: &[[f32; 3]],
-        pos: i32,
-        min_overlap: i32,
-    ) -> Option<MatchResult> {
-        let full_height = self.full_cols.len() as i32;
-        let frame_height = frame_cols.len() as i32;
-        let full_start = 0.max(pos);
-        let full_end = full_height.min(pos + frame_height);
-        let length = full_end - full_start;
-        if length < min_overlap {
-            return None;
-        }
-        let frame_start = full_start - pos;
-        let diff = range_diff(
-            &self.full_cols,
-            frame_cols,
-            full_start as usize,
-            frame_start as usize,
-            length as usize,
-            min_overlap,
-        );
-        Some(MatchResult { pos: length, diff })
-    }
-
-    fn find_known_position(
-        &self,
-        frame_cols: &[[f32; 3]],
-        predicted_pos: i32,
-        min_overlap: i32,
-    ) -> Option<MatchResult> {
-        let full_height = self.full.as_ref()?.height() as i32;
-        let frame_height = frame_cols.len() as i32;
-        let max_pos = full_height - frame_height;
-        if max_pos < 0 {
-            return None;
-        }
-        let mut best = MatchResult {
-            pos: predicted_pos.clamp(0, max_pos),
-            diff: f32::INFINITY,
-        };
-        let mut best_good = MatchResult {
-            pos: best.pos,
-            diff: f32::INFINITY,
-        };
-        let mut best_good_distance = i32::MAX;
-        let visit = |pos: i32,
-                     best: &mut MatchResult,
-                     best_good: &mut MatchResult,
-                     best_good_distance: &mut i32| {
-            let pos = pos.clamp(0, max_pos);
-            if let Some(diff) = self.known_overlap_diff(frame_cols, pos, min_overlap) {
-                if diff.diff < best.diff {
-                    *best = MatchResult {
-                        pos,
-                        diff: diff.diff,
-                    };
-                }
-                if diff.diff <= 9.0 {
-                    let distance = (pos - predicted_pos.clamp(0, max_pos)).abs();
-                    if distance < *best_good_distance
-                        || (distance == *best_good_distance && diff.diff < best_good.diff)
-                    {
-                        *best_good_distance = distance;
-                        *best_good = MatchResult {
-                            pos,
-                            diff: diff.diff,
-                        };
-                    }
-                }
-            }
-        };
-        visit(
-            predicted_pos,
-            &mut best,
-            &mut best_good,
-            &mut best_good_distance,
-        );
-        visit(
-            self.anchor_pos,
-            &mut best,
-            &mut best_good,
-            &mut best_good_distance,
-        );
-        visit(0, &mut best, &mut best_good, &mut best_good_distance);
-        visit(max_pos, &mut best, &mut best_good, &mut best_good_distance);
-        let mut pos = 0;
-        while pos <= max_pos {
-            visit(pos, &mut best, &mut best_good, &mut best_good_distance);
-            pos += 8;
-        }
-        visit(max_pos, &mut best, &mut best_good, &mut best_good_distance);
-        let refine_center = best.pos;
-        let start = (refine_center - 8).clamp(0, max_pos);
-        let end = (refine_center + 8).clamp(0, max_pos);
-        let mut pos = start;
-        while pos <= end {
-            visit(pos, &mut best, &mut best_good, &mut best_good_distance);
-            pos += 1;
-        }
-        if best_good.diff <= 9.0 {
-            Some(best_good)
-        } else {
-            Some(best)
-        }
-    }
-
-    fn find_edge_position(
-        &self,
-        frame_cols: &[[f32; 3]],
-        predicted_pos: i32,
-        min_overlap: i32,
-    ) -> Option<MatchResult> {
-        let full_height = self.full.as_ref()?.height() as i32;
-        let frame_height = frame_cols.len() as i32;
-        let min_pos = min_overlap - frame_height;
-        let max_pos = full_height - min_overlap;
-        if min_pos > max_pos {
-            return None;
-        }
-        let mut best = MatchResult {
-            pos: predicted_pos.clamp(min_pos, max_pos),
-            diff: f32::INFINITY,
-        };
-        let visit = |pos: i32, best: &mut MatchResult| {
-            let pos = pos.clamp(min_pos, max_pos);
-            let (amount, _) = overhang_amount(pos, frame_height, full_height);
-            if amount > 0 {
-                if let Some(diff) = self.known_overlap_diff(frame_cols, pos, min_overlap) {
-                    if diff.diff < best.diff {
-                        *best = MatchResult {
-                            pos,
-                            diff: diff.diff,
-                        };
-                    }
-                }
-            }
-        };
-        let scan = |start: i32, end: i32, best: &mut MatchResult| {
-            let start = start.clamp(min_pos, max_pos);
-            let end = end.clamp(min_pos, max_pos);
-            let mut pos = start.min(end);
-            while pos <= start.max(end) {
-                visit(pos, best);
-                pos += 8;
-            }
-            visit(end, best);
-        };
-        scan(predicted_pos - 160, predicted_pos + 160, &mut best);
-        scan(min_pos, -1, &mut best);
-        scan(full_height - frame_height + 1, max_pos, &mut best);
-        if best.diff.is_finite() {
-            let start = (best.pos - 8).clamp(min_pos, max_pos);
-            let end = (best.pos + 8).clamp(min_pos, max_pos);
-            let mut pos = start;
-            while pos <= end {
-                visit(pos, &mut best);
-                pos += 1;
-            }
-        }
-        Some(best)
-    }
-
-    fn try_edge_append_down(
-        &mut self,
-        frame: &Image,
-        frame_cols: &[[f32; 3]],
-        signature: Vec<u8>,
-        old_anchor: i32,
-        frame_len: u32,
-        min_overlap: i32,
-    ) -> Option<StitchResult> {
-        let full = self.full.as_ref()?;
-        if full.width() != frame.width() {
-            return None;
-        }
-        let overlap = edge_overlap_tail_head(full, frame, min_overlap as u32)?;
-        let amount = frame.height().saturating_sub(overlap);
-        let pos = full.height() as i32 - overlap as i32;
-        if amount == 0 {
-            self.anchor_pos = pos;
-            self.last_offset = pos - old_anchor;
-            self.last_cols = frame_cols.to_vec();
-            self.last_signature = Some(signature);
-            self.pending_edge = None;
-            return Some(StitchResult {
-                status: StitchStatus::NoProgress,
-                added: 0,
-                edge: None,
-                position: pos,
-                frame_len,
-            });
-        }
-        if amount < 15 {
-            return Some(StitchResult {
-                status: StitchStatus::NoProgress,
-                added: 0,
-                edge: Some(Edge::End),
-                position: pos,
-                frame_len,
-            });
-        }
-        self.append_end(frame, frame_cols, amount);
-        self.anchor_pos = pos;
-        self.last_cols = frame_cols.to_vec();
-        self.last_signature = Some(signature);
-        self.last_offset = pos - old_anchor;
-        self.pending_edge = None;
-        self.growth_edge = Some(Edge::End);
-        self.accepted += 1;
-        Some(StitchResult {
-            status: StitchStatus::Appended,
-            added: amount,
-            edge: Some(Edge::End),
-            position: pos,
-            frame_len,
-        })
-    }
-
-    fn append_end(&mut self, frame: &Image, frame_cols: &[[f32; 3]], amount: u32) {
-        let full = self.full.take().expect("full image exists");
-        let width = full.width();
-        let old_height = full.height();
-        let new_height = old_height + amount;
-        let mut merged = Image::new(width, new_height);
-        let row_bytes = width as usize * 4;
-        let old_bytes = old_height as usize * row_bytes;
-        merged.as_mut()[..old_bytes].copy_from_slice(full.as_raw());
-        let start = frame.height() - amount;
-        for y in 0..amount as usize {
-            let source_start = (start as usize + y) * row_bytes;
-            let source_end = source_start + row_bytes;
-            let dest_start = old_bytes + y * row_bytes;
-            let dest_end = dest_start + row_bytes;
-            merged.as_mut()[dest_start..dest_end]
-                .copy_from_slice(&frame.as_raw()[source_start..source_end]);
-        }
-        let col_start = frame.height().saturating_sub(amount) as usize;
-        self.full_cols.extend_from_slice(&frame_cols[col_start..]);
-        self.full = Some(merged);
-    }
-
-    fn prepend_start(&mut self, frame: &Image, frame_cols: &[[f32; 3]], amount: u32) {
-        let full = self.full.take().expect("full image exists");
-        let width = full.width();
-        let old_height = full.height();
-        let new_height = old_height + amount;
-        let mut merged = Image::new(width, new_height);
-        let row_bytes = width as usize * 4;
-        let prepend_bytes = amount as usize * row_bytes;
-        merged.as_mut()[..prepend_bytes].copy_from_slice(&frame.as_raw()[..prepend_bytes]);
-        merged.as_mut()[prepend_bytes..prepend_bytes + old_height as usize * row_bytes]
-            .copy_from_slice(full.as_raw());
-        let mut new_cols = Vec::with_capacity(new_height as usize);
-        new_cols.extend_from_slice(&frame_cols[..amount as usize]);
-        new_cols.extend_from_slice(&self.full_cols);
-        self.full_cols = new_cols;
-        self.full = Some(merged);
-    }
-}
-
-fn effective_min_overlap(frame_height: i32) -> i32 {
-    100.min(12.max(frame_height / 4))
-}
-
-fn edge_overlap_tail_head(base: &Image, next: &Image, min_overlap: u32) -> Option<u32> {
-    let search_h = base.height().min(next.height());
-    if search_h <= min_overlap || base.width() == 0 || next.width() == 0 {
-        return None;
-    }
-    let samples = base.width().min(160).max(1);
-    let base_edges = edge_rows(base, base.height() - search_h, search_h, samples);
-    let next_edges = edge_rows(next, 0, search_h, samples);
-    let mut best_overlap = 0;
-    let mut best_diff = f32::INFINITY;
-
-    for overlap in min_overlap..search_h {
-        let base_start = search_h - overlap;
-        let next_start = 0;
-        let base_slice =
-            &base_edges[(base_start * samples) as usize..(search_h * samples) as usize];
-        let next_slice = &next_edges
-            [(next_start * samples) as usize..((next_start + overlap) * samples) as usize];
-        let active = base_slice.iter().filter(|value| **value > 18).count()
-            + next_slice.iter().filter(|value| **value > 18).count();
-        if active < 24 {
-            continue;
-        }
-        let diff = edge_diff(base_slice, next_slice);
-        if diff < best_diff {
-            best_diff = diff;
-            best_overlap = overlap;
-        }
-    }
-
-    if best_overlap > 0 && best_diff <= 16.0 {
-        Some(best_overlap)
-    } else {
-        None
-    }
-}
-
-fn edge_rows(image: &Image, start_y: u32, height: u32, samples: u32) -> Vec<u8> {
-    let mut rows = Vec::with_capacity((height * samples) as usize);
-    for local_y in 0..height {
-        let y = start_y + local_y;
-        let prev_y = y.saturating_sub(1);
-        let mut previous = None;
-        for step in 0..samples {
-            let x = if samples == 1 {
-                0
-            } else {
-                ((step as u64 * (image.width() - 1) as u64) / (samples - 1) as u64) as u32
-            };
-            let gray = gray_pixel_alpha(image.get_pixel(x, y));
-            let left = previous.unwrap_or(gray);
-            let up = gray_pixel_alpha(image.get_pixel(x, prev_y));
-            let edge = (gray - left).abs() + (gray - up).abs();
-            rows.push(edge.min(255.0).round() as u8);
-            previous = Some(gray);
-        }
-    }
-    rows
-}
-
-fn edge_diff(a: &[u8], b: &[u8]) -> f32 {
-    if a.len() != b.len() || a.is_empty() {
-        return f32::INFINITY;
-    }
-    let mut total = 0u64;
-    for (left, right) in a.iter().zip(b.iter()) {
-        total += left.abs_diff(*right) as u64;
-    }
-    total as f32 / a.len() as f32
-}
-
-fn compute_cols(image: &Image) -> Vec<[f32; 3]> {
-    let height = image.height();
-    let width = image.width();
-    let mut result = Vec::with_capacity(height as usize);
-    for y in 0..height {
-        let count = width.min(96).max(1);
-        let mut values = Vec::with_capacity(count as usize);
-        let mut total = 0.0;
-        for step in 0..count {
-            let x = if count == 1 {
-                0
-            } else {
-                ((step as u64 * (width - 1) as u64) / (count - 1) as u64) as u32
-            };
-            let gray = gray_pixel(image.get_pixel(x, y));
-            total += gray;
-            values.push(gray);
-        }
-        let mean = total / count as f32;
-        let mut bright = 0.0;
-        let mut edges = 0.0;
-        let mut contrast = 0.0;
-        let mut previous = None;
-        for gray in values.iter().copied() {
-            contrast += f32::abs(gray - mean);
-            bright += (gray - mean - 8.0).max(0.0);
-            if let Some(previous) = previous {
-                edges += f32::abs(gray - previous);
-            }
-            previous = Some(gray);
-        }
-        let edge_count = count.saturating_sub(1).max(1) as f32;
-        result.push([
-            mean * 2.0,
-            contrast / count as f32,
-            (bright / count as f32) + (edges / edge_count),
-        ]);
-    }
-    result
-}
-
-fn pad_width(image: &Image, width: u32) -> Image {
-    if image.width() >= width {
-        return image.clone();
-    }
-    let mut padded = Image::new(width, image.height());
-    let source_row = image.width() as usize * 4;
-    let dest_row = width as usize * 4;
-    for y in 0..image.height() as usize {
-        let source_start = y * source_row;
-        let source_end = source_start + source_row;
-        let dest_start = y * dest_row;
-        let dest_end = dest_start + source_row;
-        padded.as_mut()[dest_start..dest_end]
-            .copy_from_slice(&image.as_raw()[source_start..source_end]);
-    }
-    padded
-}
-
-fn gray_pixel(pixel: &Rgba<u8>) -> f32 {
-    0.299 * pixel[0] as f32 + 0.587 * pixel[1] as f32 + 0.114 * pixel[2] as f32
-}
-
-fn gray_pixel_alpha(pixel: &Rgba<u8>) -> f32 {
-    let alpha = pixel[3] as f32 / 255.0;
-    gray_pixel(pixel) * alpha + 255.0 * (1.0 - alpha)
-}
-
-fn col_diff(cols1: &[[f32; 3]], cols2: &[[f32; 3]], offset: i32, min_overlap: i32) -> f32 {
-    let h1 = cols1.len() as i32;
-    let h2 = cols2.len() as i32;
-    let (a_start, b_start, length) = if offset >= 0 {
-        (offset, 0, (h1 - offset).min(h2))
-    } else {
-        (0, -offset, h1.min(h2 + offset))
-    };
-    if length < min_overlap {
-        return f32::INFINITY;
-    }
-    range_diff(
-        cols1,
-        cols2,
-        a_start as usize,
-        b_start as usize,
-        length as usize,
-        min_overlap,
-    )
-}
-
-fn range_diff(
-    cols1: &[[f32; 3]],
-    cols2: &[[f32; 3]],
-    a_start: usize,
-    b_start: usize,
-    length: usize,
-    min_overlap: i32,
-) -> f32 {
-    let top = content_top_ignore(length);
-    let bottom = content_bottom_ignore(length);
-    if length < min_overlap as usize + top + bottom {
-        return f32::INFINITY;
-    }
-    let end = length.saturating_sub(bottom);
-    let mut total = 0.0;
-    let mut count = 0usize;
-    for row in top..end {
-        let a = cols1[a_start + row];
-        let b = cols2[b_start + row];
-        total += (a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs();
-        count += 3;
-    }
-    if count == 0 {
-        f32::INFINITY
-    } else {
-        total / count as f32
-    }
-}
-
-fn content_top_ignore(height: usize) -> usize {
-    if height < 80 {
-        0
-    } else {
-        (height / 4).min(16.max(height / 10))
-    }
-}
-
-fn content_bottom_ignore(height: usize) -> usize {
-    if height < 80 {
-        0
-    } else {
-        (height / 4).min(16.max(height * 8 / 100))
-    }
-}
-
-fn offset_candidates(max_offset: i32, predict: i32) -> Vec<i32> {
-    let predict = predict.clamp(-max_offset, max_offset);
-    let mut candidates = vec![predict];
-    for delta in 1..=max_offset * 2 {
-        if predict + delta <= max_offset {
-            candidates.push(predict + delta);
-        }
-        if predict - delta >= -max_offset {
-            candidates.push(predict - delta);
-        }
-    }
-    candidates
-}
-
-fn overhang_amount(pos: i32, frame_height: i32, full_height: i32) -> (i32, Edge) {
-    let over_top = 0.max(-pos);
-    let over_bottom = 0.max(pos + frame_height - full_height);
-    if over_bottom >= over_top {
-        (over_bottom, Edge::End)
-    } else {
-        (over_top, Edge::Start)
-    }
-}
-
-fn frame_signature(image: &Image) -> Vec<u8> {
-    let cols = 18;
-    let rows = 24;
-    let mut signature = Vec::with_capacity(cols * rows);
-    for row in 0..rows {
-        let y = ((row as u32 * image.height()) / rows as u32).min(image.height() - 1);
-        for col in 0..cols {
-            let x = ((col as u32 * image.width()) / cols as u32).min(image.width() - 1);
-            signature.push(gray_pixel(image.get_pixel(x, y)).round() as u8);
-        }
-    }
-    signature
-}
-
-fn is_duplicate_signature(previous: &[u8], current: &[u8]) -> bool {
-    if previous.len() != current.len() || previous.is_empty() {
-        return false;
-    }
-    let mut total = 0u32;
-    let mut max = 0u8;
-    for (a, b) in previous.iter().zip(current.iter()) {
-        let diff = a.abs_diff(*b);
-        total += diff as u32;
-        max = max.max(diff);
-    }
-    total as f32 / previous.len() as f32 <= 1.1 && max <= 4
-}
-
-fn write_png(image: &Image, target: &OutputTarget) -> Result<(), String> {
+fn write_output(png: &[u8], target: &OutputTarget) -> Result<(), String> {
     match target {
         OutputTarget::File(path) => {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)
                     .map_err(|error| format!("failed to create {}: {error}", parent.display()))?;
             }
-            let mut file = File::create(path)
-                .map_err(|error| format!("failed to create {}: {error}", path.display()))?;
-            encode_png_fast(image, &mut file)
+            fs::write(path, png)
                 .map_err(|error| format!("failed to write {}: {error}", path.display()))
         }
         OutputTarget::Stdout => {
-            let stdout = io::stdout();
-            let mut lock = stdout.lock();
-            encode_png_fast(image, &mut lock)
-                .map_err(|error| format!("failed to write PNG to stdout: {error}"))?;
-            lock.flush()
-                .map_err(|error| format!("failed to flush stdout: {error}"))
+            let mut stdout = io::stdout().lock();
+            stdout
+                .write_all(png)
+                .and_then(|()| stdout.flush())
+                .map_err(|error| format!("failed to write PNG to stdout: {error}"))
         }
     }
 }
 
-fn encode_png_fast<W: Write>(image: &Image, writer: &mut W) -> image::ImageResult<()> {
-    let encoder = PngEncoder::new_with_quality(writer, CompressionType::Fast, FilterType::NoFilter);
-    encoder.write_image(
-        image.as_raw(),
-        image.width(),
-        image.height(),
-        image::ColorType::Rgba8.into(),
-    )
+fn encode_png(image: &Image) -> image::ImageResult<Vec<u8>> {
+    let mut png = Vec::new();
+    // Row filters make screenshots several times smaller, which even saves time.
+    let encoder =
+        PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::Adaptive);
+    let (width, height) = image.dimensions();
+    // Only selections of different widths leave transparent areas.
+    if image.pixels().all(|pixel| pixel[3] == 255) {
+        let rgb: Vec<u8> = image
+            .pixels()
+            .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
+            .collect();
+        encoder.write_image(&rgb, width, height, ExtendedColorType::Rgb8)?;
+    } else {
+        encoder.write_image(image.as_raw(), width, height, ExtendedColorType::Rgba8)?;
+    }
+    Ok(png)
 }
 
-fn post_process(config: &Config, output: &OutputTarget, image: &Image) -> Result<(), String> {
+/// The file is saved at this point, so one failing step does not stop the others.
+fn post_process(
+    config: &Config,
+    output: &OutputTarget,
+    image: &Image,
+    png: Vec<u8>,
+) -> Result<(), String> {
     let OutputTarget::File(path) = output else {
         return Ok(());
     };
+    let mut result = Ok(());
     if config.copy {
-        copy_image_to_clipboard(image)?;
+        result = result.and(copy_to_clipboard(image, png));
     }
     if config.open {
-        spawn_detached("xdg-open", path)?;
+        result = result.and(spawn_detached(Command::new("xdg-open").arg(path)));
     }
     if config.edit {
-        spawn_detached("satty", path)?;
+        result = result.and(spawn_detached(Command::new("satty").arg("-f").arg(path)));
     }
-    Ok(())
+    result
 }
 
-fn copy_image_to_clipboard(image: &Image) -> Result<(), String> {
-    let clipboard_image = clipboard_image(image);
-    let mut data = Vec::new();
-    encode_png_compact_rgb(&clipboard_image, &mut data)
-        .map_err(|error| format!("failed to encode clipboard PNG: {error}"))?;
+/// Copies the saved PNG, or a smaller one if the image is too large to paste.
+fn copy_to_clipboard(image: &Image, png: Vec<u8>) -> Result<(), String> {
+    let png = match clipboard_size(image.width(), image.height()) {
+        Some((width, height)) => {
+            let small = imageops::resize(image, width, height, ResizeFilterType::Triangle);
+            encode_png(&small)
+                .map_err(|error| format!("failed to encode clipboard PNG: {error}"))?
+        }
+        None => png,
+    };
     let mut child = Command::new("wl-copy")
-        .arg("--foreground")
-        .arg("-t")
-        .arg("image/png")
+        .args(["--foreground", "-t", "image/png"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|error| format!("failed to start wl-copy: {error}"))?;
-    {
-        let stdin = child
-            .stdin
-            .as_mut()
-            .ok_or_else(|| "failed to open wl-copy stdin".to_string())?;
-        stdin
-            .write_all(&data)
-            .map_err(|error| format!("failed to write image to wl-copy: {error}"))?;
-    }
-    drop(child);
-    Ok(())
+    child
+        .stdin
+        .take()
+        .ok_or_else(|| "failed to open wl-copy stdin".to_string())?
+        .write_all(&png)
+        .map_err(|error| format!("failed to write image to wl-copy: {error}"))
 }
 
-fn clipboard_image(image: &Image) -> Image {
-    let pixels = image.width() as u64 * image.height() as u64;
-    if pixels <= CLIPBOARD_MAX_PIXELS && image.height() <= CLIPBOARD_MAX_HEIGHT {
-        return image.clone();
+/// The size to reduce an image to for the clipboard, unless it is small enough.
+fn clipboard_size(width: u32, height: u32) -> Option<(u32, u32)> {
+    let pixels = width as u64 * height as u64;
+    if pixels <= CLIPBOARD_MAX_PIXELS && height <= CLIPBOARD_MAX_HEIGHT {
+        return None;
     }
-    let scale_by_pixels = (CLIPBOARD_MAX_PIXELS as f64 / pixels.max(1) as f64).sqrt();
-    let scale_by_height = CLIPBOARD_MAX_HEIGHT as f64 / image.height().max(1) as f64;
-    let scale = scale_by_pixels.min(scale_by_height).min(1.0);
-    let width = ((image.width() as f64 * scale).round() as u32).max(1);
-    let height = ((image.height() as f64 * scale).round() as u32).max(1);
-    imageops::resize(image, width, height, ResizeFilterType::Triangle)
+    let scale = (CLIPBOARD_MAX_PIXELS as f64 / pixels as f64)
+        .sqrt()
+        .min(CLIPBOARD_MAX_HEIGHT as f64 / height as f64);
+    let scaled = |length: u32| ((length as f64 * scale).round() as u32).max(1);
+    Some((scaled(width), scaled(height)))
 }
 
-fn encode_png_compact_rgb<W: Write>(image: &Image, writer: &mut W) -> image::ImageResult<()> {
-    let mut rgb = Vec::with_capacity(image.width() as usize * image.height() as usize * 3);
-    for pixel in image.pixels() {
-        rgb.extend_from_slice(&[pixel[0], pixel[1], pixel[2]]);
-    }
-    let encoder =
-        PngEncoder::new_with_quality(writer, CompressionType::Default, FilterType::Adaptive);
-    encoder.write_image(
-        &rgb,
-        image.width(),
-        image.height(),
-        image::ColorType::Rgb8.into(),
-    )
-}
-
-fn spawn_detached(command: &str, path: &Path) -> Result<(), String> {
-    Command::new(command)
-        .arg(path)
+fn spawn_detached(command: &mut Command) -> Result<(), String> {
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map(|_| ())
-        .map_err(|error| format!("failed to start {command}: {error}"))
+        .map_err(|error| {
+            let program = command.get_program().to_string_lossy();
+            format!("failed to start {program}: {error}")
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::Rgba;
 
-    fn row_color(index: i32) -> Rgba<u8> {
-        let index = index.wrapping_add(10_000) as u32;
-        let hash = index.wrapping_mul(2_654_435_761).rotate_left(13) ^ index.wrapping_mul(97_531);
-        Rgba([(hash >> 16) as u8, (hash >> 8) as u8, hash as u8, 255])
+    fn image(width: u32, height: u32) -> Image {
+        Image::from_fn(width, height, |x, y| Rgba([x as u8, y as u8, 7, 255]))
     }
 
-    fn vertical_frame(first_row: i32, height: u32) -> Image {
-        let width = 24;
-        let mut image = Image::new(width, height);
-        for y in 0..height {
-            let color = row_color(first_row + y as i32);
-            for x in 0..width {
-                image.put_pixel(x, y, color);
-            }
+    fn outcome(
+        status: StitchStatus,
+        edge: Option<Edge>,
+        position: i32,
+        added: u32,
+    ) -> StitchResult {
+        StitchResult {
+            status,
+            added,
+            edge,
+            position,
+            frame_len: 80,
         }
-        image
     }
 
-    fn edge_pattern_frame(first_row: u32, height: u32) -> Image {
-        let width = 64;
-        let mut image = Image::new(width, height);
-        for y in 0..height {
-            let global_y = first_row + y;
-            for x in 0..width {
-                let mark = (x + global_y * 3) % 17 == 0 || (x * 5 + global_y) % 29 == 0;
-                let value = if mark { 20 } else { 235 };
-                image.put_pixel(x, y, Rgba([value, value, value, 255]));
-            }
-        }
-        image
-    }
-
-    #[test]
-    fn edge_overlap_matches_tail_to_head() {
-        let base = edge_pattern_frame(0, 80);
-        let next = edge_pattern_frame(50, 80);
-        assert_eq!(edge_overlap_tail_head(&base, &next, 12), Some(30));
+    fn parse(args: &[&str]) -> Result<Config, String> {
+        parse_args(args.iter().map(|arg| arg.to_string()).collect())
     }
 
     #[test]
     fn crop_image_vertical_keeps_middle_rows() {
-        let image = vertical_frame(0, 10);
-        let cropped = crop_image_vertical(image, 2, 3).expect("cropped image");
+        let cropped = crop_image_vertical(image(4, 10), 2, 3);
         assert_eq!(cropped.height(), 5);
-        assert_eq!(*cropped.get_pixel(0, 0), row_color(2));
-        assert_eq!(*cropped.get_pixel(0, 4), row_color(6));
+        assert_eq!(cropped.get_pixel(0, 0)[1], 2);
+        assert_eq!(cropped.get_pixel(0, 4)[1], 6);
     }
 
     #[test]
-    fn no_progress_updates_capture_indicator_without_forcing_follow() {
-        let mut stitcher = Stitcher::new();
-        assert_eq!(
-            stitcher.push_frame_result(vertical_frame(0, 80)).status,
-            StitchStatus::FirstFrame
-        );
-        assert_eq!(
-            stitcher.push_frame_result(vertical_frame(60, 80)).status,
-            StitchStatus::Appended
-        );
-
+    fn preview_follows_the_edge_that_grows() {
         let mut view = PreviewView::default();
-        sync_preview_view(
-            &mut view,
-            &stitcher,
-            StitchResult {
-                status: StitchStatus::NoProgress,
-                added: 0,
-                edge: None,
-                position: 30,
-                frame_len: 80,
-            },
-            320,
+        view.follow(outcome(StitchStatus::FirstFrame, None, 0, 80), 80);
+        view.follow(
+            outcome(StitchStatus::Appended, Some(Edge::End), 60, 60),
+            140,
         );
-        assert_eq!(view.capture_pos, 30);
-        assert_eq!(view.capture_len, 80);
-        assert_eq!(view.scrub_pos, 0);
-
-        sync_preview_view(
-            &mut view,
-            &stitcher,
-            StitchResult {
-                status: StitchStatus::NoProgress,
-                added: 0,
-                edge: Some(Edge::Start),
-                position: 44,
-                frame_len: 80,
-            },
-            320,
-        );
-        assert_eq!(view.capture_pos, 30);
-    }
-
-    #[test]
-    fn manual_append_forces_preview_to_bottom() {
-        let mut stitcher = Stitcher::new();
-        assert_eq!(
-            stitcher.push_frame_result(vertical_frame(0, 80)).status,
-            StitchStatus::FirstFrame
-        );
-        stitcher.append_without_dedup(vertical_frame(80, 80));
-
-        let mut view = PreviewView {
-            following: false,
-            scrub_pos: 10,
-            capture_pos: 10,
-            capture_len: 80,
-            ..Default::default()
-        };
-        force_preview_to_bottom(&mut view, &stitcher, 80);
-        assert!(view.following);
-        assert_eq!(view.capture_pos, 80);
-        assert_eq!(view.capture_len, 0);
-        assert_eq!(view.scrub_pos, 80);
+        assert_eq!((view.capture_pos, view.scrub_pos), (60, 60));
         assert_eq!(view.edge, Some(Edge::End));
+
+        // Within the image only the indicator moves.
+        view.follow(outcome(StitchStatus::NoProgress, None, 30, 0), 140);
+        assert_eq!((view.capture_pos, view.scrub_pos), (30, 60));
+
+        view.follow(
+            outcome(StitchStatus::Appended, Some(Edge::Start), 0, 20),
+            160,
+        );
+        assert_eq!((view.capture_pos, view.scrub_pos), (0, 0));
+        assert_eq!(view.options(320).edge, Some(Edge::Start));
     }
 
     #[test]
-    fn upward_auto_follow_keeps_preview_at_top() {
-        let mut stitcher = Stitcher::new();
-        let first = stitcher.push_frame_result(vertical_frame(120, 80));
+    fn crop_stays_at_the_same_content_while_the_image_grows() {
         let mut view = PreviewView::default();
-        sync_preview_view(&mut view, &stitcher, first, 320);
-
-        let second = stitcher.push_frame_result(vertical_frame(60, 80));
-        assert_eq!(second.status, StitchStatus::Appended);
-        assert_eq!(second.edge, Some(Edge::Start));
-        sync_preview_view(&mut view, &stitcher, second, 320);
-        assert!(view.following);
-        assert_eq!(view.capture_pos, 0);
-        assert_eq!(view.scrub_pos, 0);
-        assert_eq!(view.edge, Some(Edge::Start));
-
-        let duplicate = StitchResult {
-            status: StitchStatus::NoProgress,
-            added: 0,
-            edge: None,
-            position: 0,
-            frame_len: 80,
-        };
-        sync_preview_view(&mut view, &stitcher, duplicate, 320);
-        assert_eq!(view.capture_pos, 0);
-        assert_eq!(view.scrub_pos, 0);
-        assert_eq!(view.edge, Some(Edge::Start));
+        let drag = |edge, source_y| PreviewCropDrag { edge, source_y };
+        view.drag_crop(100, drag(PreviewCropEdge::Top, 10));
+        view.drag_crop(100, drag(PreviewCropEdge::Bottom, 70));
+        assert_eq!((view.crop_top, view.crop_bottom), (10, 30));
+        view.follow(outcome(StitchStatus::Appended, Some(Edge::End), 0, 5), 105);
+        view.follow(
+            outcome(StitchStatus::Appended, Some(Edge::Start), 0, 7),
+            112,
+        );
+        assert_eq!((view.crop_top, view.crop_bottom), (17, 35));
     }
 
     #[test]
-    fn appends_downward_frames() {
-        let mut stitcher = Stitcher::new();
-        let first = stitcher.push_frame_result(vertical_frame(0, 80));
-        assert_eq!(first.status, StitchStatus::FirstFrame);
-        let second = stitcher.push_frame_result(vertical_frame(60, 80));
-        assert_eq!(second.status, StitchStatus::Appended);
-        assert_eq!(second.edge, Some(Edge::End));
-        assert_eq!(second.added, 60);
-        let full = stitcher.full.as_ref().expect("stitched image");
-        assert_eq!(full.height(), 140);
-        assert_eq!(*full.get_pixel(0, 0), row_color(0));
-        assert_eq!(*full.get_pixel(0, 139), row_color(139));
+    fn encoded_png_keeps_pixels_and_transparency() {
+        let mut picture = image(5, 3);
+        for expected in [image::ColorType::Rgb8, image::ColorType::Rgba8] {
+            let png = encode_png(&picture).expect("PNG");
+            let decoded = image::load_from_memory(&png).expect("decoded");
+            assert_eq!(decoded.color(), expected);
+            assert_eq!(decoded.to_rgba8(), picture);
+            picture.put_pixel(1, 1, Rgba([0, 0, 0, 0]));
+        }
     }
 
     #[test]
-    fn prepends_upward_frames() {
-        let mut stitcher = Stitcher::new();
-        assert_eq!(
-            stitcher.push_frame_result(vertical_frame(60, 80)).status,
-            StitchStatus::FirstFrame
-        );
-
-        let second = stitcher.push_frame_result(vertical_frame(0, 80));
-        assert_eq!(second.status, StitchStatus::Appended);
-        assert_eq!(second.edge, Some(Edge::Start));
-        assert_eq!(second.added, 60);
-
-        let full = stitcher.full.as_ref().expect("stitched image");
-        assert_eq!(full.height(), 140);
-        assert_eq!(*full.get_pixel(0, 0), row_color(0));
-        assert_eq!(*full.get_pixel(0, 139), row_color(139));
+    fn only_huge_images_are_reduced_for_the_clipboard() {
+        assert_eq!(clipboard_size(1000, 16_000), None);
+        assert_eq!(clipboard_size(1000, 32_000), Some((500, 16_000)));
+        let (width, height) = clipboard_size(4000, 12_000).expect("reduced");
+        assert!(width as u64 * height as u64 <= CLIPBOARD_MAX_PIXELS + 12_000);
     }
 
     #[test]
-    fn can_prepend_after_downward_scroll_then_append_again() {
-        let mut stitcher = Stitcher::new();
-        assert_eq!(
-            stitcher.push_frame_result(vertical_frame(0, 80)).status,
-            StitchStatus::FirstFrame
-        );
-        assert_eq!(
-            stitcher.push_frame_result(vertical_frame(60, 80)).status,
-            StitchStatus::Appended
-        );
-
-        let upward = stitcher.push_frame_result(vertical_frame(-20, 80));
-        assert_eq!(upward.status, StitchStatus::Appended);
-        assert_eq!(upward.edge, Some(Edge::Start));
-        assert_eq!(upward.added, 20);
-
-        let known = stitcher.push_frame_result(vertical_frame(60, 80));
-        assert_eq!(known.status, StitchStatus::NoProgress);
-
-        let downward = stitcher.push_frame_result(vertical_frame(100, 80));
-        assert_eq!(downward.status, StitchStatus::Appended);
-        assert_eq!(downward.edge, Some(Edge::End));
-        assert_eq!(downward.added, 40);
-
-        let full = stitcher.full.as_ref().expect("stitched image");
-        assert_eq!(full.height(), 200);
-        assert_eq!(*full.get_pixel(0, 0), row_color(-20));
-        assert_eq!(*full.get_pixel(0, 199), row_color(179));
+    fn stdout_output_is_not_copied() {
+        for args in [&["-o", "-"][..], &["-"]] {
+            let config = parse(args).expect("config");
+            assert_eq!(config.output.as_deref(), Some("-"));
+            assert!(!config.copy);
+        }
+        assert!(parse(&["-o", "-", "--copy"]).is_err());
+        assert!(parse(&[]).expect("config").copy);
+        assert!(!parse(&["--no-copy"]).expect("config").copy);
     }
 
     #[test]
-    fn continuous_upward_scroll_prepends_multiple_times() {
-        let mut stitcher = Stitcher::new();
-        assert_eq!(
-            stitcher.push_frame_result(vertical_frame(120, 80)).status,
-            StitchStatus::FirstFrame
-        );
-
-        let second = stitcher.push_frame_result(vertical_frame(60, 80));
-        assert_eq!(second.status, StitchStatus::Appended);
-        assert_eq!(second.edge, Some(Edge::Start));
-        assert_eq!(second.added, 60);
-
-        let third = stitcher.push_frame_result(vertical_frame(0, 80));
-        assert_eq!(third.status, StitchStatus::Appended);
-        assert_eq!(third.edge, Some(Edge::Start));
-        assert_eq!(third.added, 60);
-
-        let full = stitcher.full.as_ref().expect("stitched image");
-        assert_eq!(full.height(), 200);
-        assert_eq!(*full.get_pixel(0, 0), row_color(0));
-        assert_eq!(*full.get_pixel(0, 199), row_color(199));
+    fn both_spellings_of_border_work() {
+        for option in ["--no-border", "--no-boarder"] {
+            assert!(!parse(&[option]).expect("config").show_border);
+        }
+        for option in ["--border-color", "--boarder-color"] {
+            let config = parse(&[option, "#0102ff"]).expect("config");
+            assert_eq!(config.border_color, Some([1, 2, 255]));
+        }
     }
 
     #[test]
-    fn rejected_frame_does_not_poison_next_append() {
+    fn stream_ends_with_the_whole_image() {
+        let dir = env::temp_dir().join(format!("wl-longshot-test-{}", std::process::id()));
+        let mut stream = StreamWriter::new(dir.clone(), true, 1).expect("stream");
         let mut stitcher = Stitcher::new();
-        assert_eq!(
-            stitcher.push_frame_result(vertical_frame(0, 80)).status,
-            StitchStatus::FirstFrame
-        );
-        assert_eq!(
-            stitcher.push_frame_result(vertical_frame(60, 80)).status,
-            StitchStatus::Appended
-        );
-
-        let bad = stitcher.push_frame_result(vertical_frame(500, 80));
-        assert_eq!(bad.status, StitchStatus::NoMatch);
-
-        let next = stitcher.push_frame_result(vertical_frame(100, 80));
-        assert_eq!(next.status, StitchStatus::Appended);
-        assert_eq!(next.edge, Some(Edge::End));
-        assert_eq!(next.added, 40);
-
-        let full = stitcher.full.as_ref().expect("stitched image");
-        assert_eq!(full.height(), 180);
-        assert_eq!(*full.get_pixel(0, 179), row_color(179));
+        for _ in 0..5 {
+            let outcome = stitcher.append_whole(image(40, 30));
+            stream
+                .update(&stitcher, outcome.accepted())
+                .expect("update");
+        }
+        stream.finish(&stitcher).expect("finish");
+        let latest = image::open(dir.join("latest.png")).expect("latest.png");
+        let manifest = fs::read_to_string(dir.join("manifest.json")).expect("manifest");
+        fs::remove_dir_all(&dir).expect("clean up");
+        assert_eq!(latest.height(), 150);
+        assert!(manifest.contains("\"height\": 150"), "{manifest}");
     }
 }

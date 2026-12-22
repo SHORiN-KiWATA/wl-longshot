@@ -1,27 +1,35 @@
-use image::{ImageBuffer, Rgba};
+use crate::stitch::{Edge, Image};
+use image::imageops;
 use memmap2::{MmapMut, MmapOptions};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fs::{MemfdFlags, memfd_create};
+use rustix::io::Errno;
 use std::env;
-use std::fs;
-use std::os::fd::AsFd;
+use std::fmt;
+use std::fs::{self, File};
+use std::io::ErrorKind;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::path::PathBuf;
-use tempfile::tempfile;
+use std::thread;
+use std::time::Duration;
+use wayland_client::backend::WaylandError;
 use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_output, wl_pointer, wl_region, wl_registry, wl_seat, wl_shm,
     wl_shm_pool, wl_surface,
 };
-use wayland_client::backend::WaylandError;
-use wayland_client::{Connection, Dispatch, QueueHandle, WEnum, delegate_noop};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1, zxdg_output_v1};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 use wayland_protocols_wlr::screencopy::v1::client::{
     zwlr_screencopy_frame_v1, zwlr_screencopy_manager_v1,
 };
 
-pub type Image = ImageBuffer<Rgba<u8>, Vec<u8>>;
 const APP_ID: &str = "wl-longshot";
 const PREVIEW_PADDING: u32 = 8;
 const PREVIEW_SCROLLBAR_GUTTER: u32 = 10;
+/// A frame can fail now and then, e.g. while the output changes its mode.
+const CAPTURE_ATTEMPTS: u32 = 5;
+const CAPTURE_RETRY_DELAY: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Copy, Debug)]
 pub struct OverlayConfig {
@@ -36,25 +44,17 @@ pub struct PreviewConfig {
     pub width: u32,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct PreviewOptions {
     pub width: u32,
     pub zoomed: bool,
     pub source_pos: u32,
     pub frame_len: u32,
-    pub edge: PreviewEdge,
+    pub edge: Option<Edge>,
     pub capture_pos: u32,
     pub capture_len: u32,
-    pub crop_enabled: bool,
     pub crop_top: u32,
     pub crop_bottom: u32,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PreviewEdge {
-    None,
-    Start,
-    End,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -94,6 +94,7 @@ struct OutputInfo {
     width: i32,
     height: i32,
     has_geometry: bool,
+    transform: wl_output::Transform,
 }
 
 #[derive(Debug)]
@@ -103,7 +104,7 @@ struct BufferState {
     width: u32,
     height: u32,
     stride: u32,
-    format: u32,
+    format: wl_shm::Format,
 }
 
 #[derive(Debug)]
@@ -148,7 +149,6 @@ struct PreviewInteraction {
     viewport: PreviewViewport,
     crop_top: u32,
     crop_bottom: u32,
-    crop_enabled: bool,
 }
 
 #[derive(Debug)]
@@ -164,10 +164,11 @@ struct CaptureState {
     geometry: Rect,
     target_index: Option<usize>,
     frame: Option<zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1>,
+    /// Receives the frames; kept from one to the next.
     buffer: Option<BufferState>,
-    frame_done: bool,
-    frame_failed: bool,
-    frame_flags: u32,
+    /// Set once the current frame has arrived or failed.
+    frame_result: Option<Result<(), String>>,
+    frame_inverted: bool,
     overlay: Option<OverlayState>,
     preview: Option<PreviewState>,
     preview_width: u32,
@@ -183,10 +184,8 @@ struct CaptureState {
 }
 
 pub struct FrameCapturer {
-    connection: Connection,
     event_queue: wayland_client::EventQueue<CaptureState>,
     state: CaptureState,
-    fps: u32,
 }
 
 impl Rect {
@@ -217,8 +216,14 @@ impl Rect {
     }
 }
 
+impl fmt::Display for Rect {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{},{} {}x{}", self.x, self.y, self.width, self.height)
+    }
+}
+
 impl FrameCapturer {
-    pub fn new(geometry: Rect, fps: u32, overlay_config: OverlayConfig) -> Result<Self, String> {
+    pub fn new(geometry: Rect, overlay_config: OverlayConfig) -> Result<Self, String> {
         let connection = Connection::connect_to_env()
             .map_err(|error| format!("failed to connect to Wayland display: {error}"))?;
         let mut event_queue = connection.new_event_queue();
@@ -238,9 +243,8 @@ impl FrameCapturer {
             target_index: None,
             frame: None,
             buffer: None,
-            frame_done: false,
-            frame_failed: false,
-            frame_flags: 0,
+            frame_result: None,
+            frame_inverted: false,
             overlay: None,
             preview: None,
             preview_width: overlay_config.preview.width,
@@ -275,9 +279,6 @@ impl FrameCapturer {
         if state.shm.is_none() {
             return Err("required Wayland protocol is missing: wl_shm".to_string());
         }
-        if state.screencopy.is_none() {
-            return Err("required Wayland protocol is missing: wlr-screencopy".to_string());
-        }
         state.target_index = state.find_target_output();
         if state.target_index.is_none() {
             return Err("failed to resolve target output".to_string());
@@ -297,97 +298,60 @@ impl FrameCapturer {
                 .map_err(|error| format!("failed to flush capture overlays: {error}"))?;
         }
 
-        Ok(Self {
-            connection,
-            event_queue,
-            state,
-            fps,
-        })
+        Ok(Self { event_queue, state })
     }
 
-    pub fn capture_frame_interruptible<F, S>(
+    /// The border and the preview also work without this protocol.
+    pub fn require_screencopy(&self) -> Result<(), String> {
+        match self.state.screencopy {
+            Some(_) => Ok(()),
+            None => Err(
+                "required Wayland protocol is missing: wlr-screencopy (try --backend grim)"
+                    .to_string(),
+            ),
+        }
+    }
+
+    /// Captures the region. None if `stopped` turned true, which `wake`
+    /// becoming readable has to announce.
+    pub fn capture_frame(
         &mut self,
-        mut should_stop: F,
-        stop_wake: Option<S>,
-    ) -> Result<Option<Image>, String>
-    where
-        F: FnMut() -> bool,
-        S: AsFd,
-    {
-        let _ = self.connection.flush();
-        let qh = self.event_queue.handle();
-        self.state.request_frame(&qh)?;
-        while !self.state.frame_done {
-            if should_stop() {
-                if let Some(frame) = self.state.frame.take() {
-                    frame.destroy();
+        stopped: impl Fn() -> bool,
+        wake: &impl AsFd,
+    ) -> Result<Option<Image>, String> {
+        let mut attempt = 1;
+        loop {
+            self.state.request_frame(&self.event_queue.handle())?;
+            let result = loop {
+                if let Some(result) = self.state.frame_result.take() {
+                    break result;
                 }
-                return Ok(None);
-            }
-            let dispatched = self
-                .event_queue
-                .dispatch_pending(&mut self.state)
-                .map_err(|error| format!("failed to dispatch Wayland events: {error}"))?;
-            if dispatched > 0 || self.state.frame_done {
-                continue;
-            }
-            self.event_queue
-                .flush()
-                .map_err(|error| format!("failed to flush Wayland requests: {error}"))?;
-            let Some(guard) = self.event_queue.prepare_read() else {
-                continue;
-            };
-            let wayland_fd = guard.connection_fd();
-            let stop_fd = stop_wake.as_ref().map(|stream| stream.as_fd());
-            let mut fds = if let Some(stop_fd) = stop_fd {
-                vec![
-                    PollFd::from_borrowed_fd(wayland_fd, PollFlags::IN | PollFlags::ERR),
-                    PollFd::from_borrowed_fd(stop_fd, PollFlags::IN | PollFlags::ERR),
-                ]
-            } else {
-                vec![PollFd::from_borrowed_fd(
-                    wayland_fd,
-                    PollFlags::IN | PollFlags::ERR,
-                )]
-            };
-            poll(&mut fds, None)
-                .map_err(|error| format!("failed to poll Wayland socket: {error}"))?;
-            let stop_ready = fds
-                .get(1)
-                .is_some_and(|fd| fd.revents().intersects(PollFlags::IN | PollFlags::ERR));
-            if stop_ready || should_stop() {
-                drop(guard);
-                if let Some(frame) = self.state.frame.take() {
-                    frame.destroy();
+                if stopped() {
+                    return Ok(None);
                 }
-                return Ok(None);
+                self.dispatch(Some(wake.as_fd()), None)?;
+            };
+            match result {
+                Ok(()) => return self.state.read_frame().map(Some),
+                Err(_) if attempt < CAPTURE_ATTEMPTS => thread::sleep(CAPTURE_RETRY_DELAY),
+                Err(error) => return Err(error),
             }
-            read_events_tolerant(guard)?;
-            self.event_queue
-                .dispatch_pending(&mut self.state)
-                .map_err(|error| format!("failed to dispatch Wayland events: {error}"))?;
+            attempt += 1;
         }
-        if self.state.frame_failed {
-            return Ok(None);
-        }
-        let image = self.state.take_image()?;
-        Ok(Some(image))
     }
 
-    pub fn fps(&self) -> u32 {
-        self.fps
+    /// Rows of the stitched image that the preview shows.
+    pub fn preview_rows(&self) -> u32 {
+        self.state
+            .preview_interaction
+            .map_or(0, |interaction| interaction.viewport.source_len)
     }
 
     pub fn update_preview(&mut self, image: &Image, options: PreviewOptions) -> Result<(), String> {
         self.state.preview_width = options.width;
         self.state
             .draw_preview(&self.event_queue.handle(), image, options)?;
-        self.event_queue
-            .dispatch_pending(&mut self.state)
-            .map_err(|error| format!("failed to dispatch Wayland events: {error}"))?;
-        self.event_queue
-            .flush()
-            .map_err(|error| format!("failed to flush preview overlay: {error}"))
+        self.flush()
     }
 
     pub fn refresh_crop_drag(
@@ -407,7 +371,7 @@ impl FrameCapturer {
     }
 
     pub fn take_preview_events(&mut self) -> Result<PreviewEvents, String> {
-        self.pump_pending_events()?;
+        self.dispatch(None, Some(Duration::ZERO))?;
         Ok(PreviewEvents {
             toggle_zoom: std::mem::take(&mut self.state.preview_toggle_zoom),
             scroll_delta: std::mem::take(&mut self.state.preview_scroll_delta),
@@ -416,65 +380,71 @@ impl FrameCapturer {
         })
     }
 
-    fn pump_pending_events(&mut self) -> Result<(), String> {
-        loop {
-            let dispatched = self
-                .event_queue
-                .dispatch_pending(&mut self.state)
-                .map_err(|error| format!("failed to dispatch Wayland events: {error}"))?;
-            if dispatched > 0 {
-                continue;
-            }
-            self.event_queue
-                .flush()
-                .map_err(|error| format!("failed to flush Wayland requests: {error}"))?;
-            let Some(guard) = self.event_queue.prepare_read() else {
-                continue;
-            };
-            let wayland_fd = guard.connection_fd();
-            let mut fds = [PollFd::from_borrowed_fd(
-                wayland_fd,
-                PollFlags::IN | PollFlags::ERR,
-            )];
-            let timeout = Timespec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            };
-            poll(&mut fds, Some(&timeout))
-                .map_err(|error| format!("failed to poll Wayland socket: {error}"))?;
-            let ready = fds[0].revents().intersects(PollFlags::IN | PollFlags::ERR);
-            if !ready {
-                drop(guard);
-                break;
-            }
-            read_events_tolerant(guard)?;
+    /// Handles the events that have arrived. Without any, waits for the first
+    /// one until `timeout` has passed or `wake` becomes readable.
+    fn dispatch(
+        &mut self,
+        wake: Option<BorrowedFd>,
+        timeout: Option<Duration>,
+    ) -> Result<(), String> {
+        if self.dispatch_pending()? > 0 {
+            return Ok(());
         }
+        self.flush()?;
+        if let Some(guard) = self.event_queue.prepare_read() {
+            let timeout = timeout.map(|timeout| Timespec {
+                tv_sec: timeout.as_secs() as _,
+                tv_nsec: timeout.subsec_nanos() as _,
+            });
+            let mut fds = vec![PollFd::from_borrowed_fd(
+                guard.connection_fd(),
+                PollFlags::IN,
+            )];
+            fds.extend(wake.map(|wake| PollFd::from_borrowed_fd(wake, PollFlags::IN)));
+            match poll(&mut fds, timeout.as_ref()) {
+                Ok(_) => {}
+                Err(Errno::INTR) => return Ok(()),
+                Err(error) => return Err(format!("failed to poll Wayland socket: {error}")),
+            }
+            let ready = !fds[0].revents().is_empty();
+            drop(fds);
+            if ready {
+                read_events_tolerant(guard)?;
+            }
+        }
+        self.dispatch_pending().map(|_| ())
+    }
+
+    fn dispatch_pending(&mut self) -> Result<usize, String> {
         self.event_queue
             .dispatch_pending(&mut self.state)
-            .map_err(|error| format!("failed to dispatch Wayland events: {error}"))?;
-        Ok(())
+            .map_err(|error| format!("failed to dispatch Wayland events: {error}"))
+    }
+
+    /// Requests that a busy compositor does not accept yet are sent next time.
+    fn flush(&self) -> Result<(), String> {
+        match self.event_queue.flush() {
+            Err(WaylandError::Io(error)) if error.kind() == ErrorKind::WouldBlock => Ok(()),
+            result => result.map_err(|error| format!("failed to flush Wayland requests: {error}")),
+        }
     }
 }
 
 /// Reads events from a prepared guard, treating `WouldBlock` as "nothing to
 /// do": `read()` returns it when the socket only held internal events such as
 /// the `wl_display.delete_id` replies to our destroy requests.
-fn read_events_tolerant(
-    guard: wayland_client::backend::ReadEventsGuard,
-) -> Result<(), String> {
+fn read_events_tolerant(guard: wayland_client::backend::ReadEventsGuard) -> Result<(), String> {
     match guard.read() {
-        Ok(_) => Ok(()),
-        Err(WaylandError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
-        Err(error) => Err(format!("failed to read Wayland events: {error}")),
+        Err(WaylandError::Io(error)) if error.kind() == ErrorKind::WouldBlock => Ok(()),
+        result => result
+            .map(|_| ())
+            .map_err(|error| format!("failed to read Wayland events: {error}")),
     }
 }
 
 impl CaptureState {
     fn crop_edge_at_pointer(&self) -> Option<PreviewCropEdge> {
         let interaction = self.preview_interaction?;
-        if !interaction.crop_enabled {
-            return None;
-        }
         let x = self.pointer_x.round() as i32;
         let y = self.pointer_y.round() as i32;
         let content_x = interaction.padding as i32;
@@ -483,17 +453,17 @@ impl CaptureState {
             return None;
         }
         let handle_radius = 8;
-        if let Some(top_y) = crop_source_to_pointer_y(interaction, interaction.crop_top) {
-            if (y - (content_y + top_y as i32)).abs() <= handle_radius {
-                return Some(PreviewCropEdge::Top);
-            }
+        if let Some(top_y) = crop_source_to_pointer_y(interaction, interaction.crop_top)
+            && (y - (content_y + top_y as i32)).abs() <= handle_radius
+        {
+            return Some(PreviewCropEdge::Top);
         }
         let bottom_source =
             bottom_source_from_crop(interaction.crop_top, interaction.crop_bottom, interaction);
-        if let Some(bottom_y) = crop_source_to_pointer_y(interaction, bottom_source) {
-            if (y - (content_y + bottom_y as i32)).abs() <= handle_radius {
-                return Some(PreviewCropEdge::Bottom);
-            }
+        if let Some(bottom_y) = crop_source_to_pointer_y(interaction, bottom_source)
+            && (y - (content_y + bottom_y as i32)).abs() <= handle_radius
+        {
+            return Some(PreviewCropEdge::Bottom);
         }
         None
     }
@@ -505,9 +475,6 @@ impl CaptureState {
         let Some(interaction) = self.preview_interaction else {
             return;
         };
-        if !interaction.crop_enabled {
-            return;
-        }
         let relative_y = (self.pointer_y - interaction.padding as f64)
             .round()
             .clamp(0.0, interaction.content_height.saturating_sub(1) as f64)
@@ -535,14 +502,10 @@ impl CaptureState {
     }
 
     fn request_frame(&mut self, qh: &QueueHandle<Self>) -> Result<(), String> {
-        self.frame_done = false;
-        self.frame_failed = false;
-        self.frame_flags = 0;
-        // Dropping the proxies does not destroy the server-side objects; the
-        // destructor requests must be sent explicitly or they leak per frame.
-        if let Some(buffer) = self.buffer.take() {
-            buffer.buffer.destroy();
-        }
+        self.frame_result = None;
+        self.frame_inverted = false;
+        // Dropping the proxy does not destroy the server-side object; the
+        // destructor request must be sent explicitly or it leaks per frame.
         if let Some(frame) = self.frame.take() {
             frame.destroy();
         }
@@ -639,15 +602,7 @@ impl CaptureState {
             self.preview_width,
             PreviewOptions {
                 width: self.preview_width,
-                zoomed: false,
-                source_pos: 0,
-                frame_len: 0,
-                edge: PreviewEdge::None,
-                capture_pos: 0,
-                capture_len: 0,
-                crop_enabled: false,
-                crop_top: 0,
-                crop_bottom: 0,
+                ..PreviewOptions::default()
             },
         );
         let surface = compositor.create_surface(qh, ());
@@ -772,7 +727,6 @@ impl CaptureState {
             options.edge,
             options.capture_pos,
             options.capture_len,
-            options.crop_enabled,
             options.crop_top,
             options.crop_bottom,
         );
@@ -805,8 +759,7 @@ impl CaptureState {
         let gap = 10;
         let padding = PREVIEW_PADDING;
         let desired_content_width = if options.zoomed {
-            let output_limit = ((target.width.max(1) as u32) * 45 / 100).clamp(240, 720);
-            options.width.max(output_limit).min(output_limit)
+            ((target.width.max(1) as u32) * 45 / 100).clamp(240, 720)
         } else {
             options.width.max(1)
         };
@@ -898,28 +851,42 @@ impl CaptureState {
         width: u32,
         height: u32,
     ) -> Result<BufferState, String> {
+        let stride = width
+            .checked_mul(4)
+            .ok_or_else(|| "overlay stride overflow".to_string())?;
+        self.create_buffer(qh, wl_shm::Format::Argb8888, width, height, stride)
+    }
+
+    fn create_buffer(
+        &self,
+        qh: &QueueHandle<Self>,
+        format: wl_shm::Format,
+        width: u32,
+        height: u32,
+        stride: u32,
+    ) -> Result<BufferState, String> {
         let shm = self
             .shm
             .as_ref()
             .ok_or_else(|| "wl_shm is unavailable".to_string())?;
-        let stride = width
-            .checked_mul(4)
-            .ok_or_else(|| "overlay stride overflow".to_string())?;
         let size = stride
             .checked_mul(height)
-            .ok_or_else(|| "overlay buffer size overflow".to_string())?;
-        let file = tempfile().map_err(|error| format!("failed to create shm file: {error}"))?;
+            .and_then(|size| i32::try_from(size).ok())
+            .ok_or_else(|| "shm buffer size overflow".to_string())?;
+        let file = memfd_create(APP_ID, MemfdFlags::CLOEXEC)
+            .map(File::from)
+            .map_err(|error| format!("failed to create shm file: {error}"))?;
         file.set_len(size as u64)
             .map_err(|error| format!("failed to resize shm file: {error}"))?;
         let mmap = unsafe { MmapOptions::new().len(size as usize).map_mut(&file) }
             .map_err(|error| format!("failed to mmap shm file: {error}"))?;
-        let pool = shm.create_pool(file.as_fd(), size as i32, qh, ());
+        let pool = shm.create_pool(file.as_fd(), size, qh, ());
         let buffer = pool.create_buffer(
             0,
             width as i32,
             height as i32,
             stride as i32,
-            wl_shm::Format::Argb8888,
+            format,
             qh,
             (),
         );
@@ -930,11 +897,12 @@ impl CaptureState {
             width,
             height,
             stride,
-            format: wl_shm::Format::Argb8888 as u32,
+            format,
         })
     }
 
-    fn create_buffer(
+    /// Provides a buffer as the compositor asks for, usually the last one.
+    fn prepare_buffer(
         &mut self,
         qh: &QueueHandle<Self>,
         format: WEnum<wl_shm::Format>,
@@ -942,64 +910,55 @@ impl CaptureState {
         height: u32,
         stride: u32,
     ) -> Result<(), String> {
-        let shm = self
-            .shm
-            .as_ref()
-            .ok_or_else(|| "wl_shm is unavailable".to_string())?;
-        let size = stride
-            .checked_mul(height)
-            .ok_or_else(|| "capture buffer size overflow".to_string())?;
-        let file = tempfile().map_err(|error| format!("failed to create shm file: {error}"))?;
-        file.set_len(size as u64)
-            .map_err(|error| format!("failed to resize shm file: {error}"))?;
-        let mmap = unsafe { MmapOptions::new().len(size as usize).map_mut(&file) }
-            .map_err(|error| format!("failed to mmap shm file: {error}"))?;
-        let pool = shm.create_pool(file.as_fd(), size as i32, qh, ());
-        let wl_format = match format {
-            WEnum::Value(value) => value,
-            WEnum::Unknown(value) => {
-                return Err(format!("unsupported wl_shm format: 0x{value:08x}"));
+        let format = match format {
+            WEnum::Value(format) if pixel_reader(format).is_some() => format,
+            WEnum::Value(format) => return Err(format!("unsupported wl_shm format: {format:?}")),
+            WEnum::Unknown(format) => {
+                return Err(format!("unsupported wl_shm format: 0x{format:08x}"));
             }
         };
-        let buffer = pool.create_buffer(
-            0,
-            width as i32,
-            height as i32,
-            stride as i32,
-            wl_format,
-            qh,
-            (),
-        );
-        pool.destroy();
-        self.buffer = Some(BufferState {
-            buffer,
-            mmap,
-            width,
-            height,
-            stride,
-            format: wl_format as u32,
-        });
+        if let Some(buffer) = &self.buffer {
+            if (buffer.format, buffer.width, buffer.height, buffer.stride)
+                == (format, width, height, stride)
+            {
+                return Ok(());
+            }
+            buffer.buffer.destroy();
+        }
+        self.buffer = None;
+        self.buffer = Some(self.create_buffer(qh, format, width, height, stride)?);
         Ok(())
     }
 
-    fn take_image(&mut self) -> Result<Image, String> {
-        if let Some(frame) = self.frame.take() {
-            frame.destroy();
+    fn copy_frame(&mut self, frame: &zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1) {
+        match &self.buffer {
+            _ if self.frame_result.is_some() => {}
+            Some(buffer) => frame.copy(&buffer.buffer),
+            None => {
+                self.frame_result = Some(Err("compositor offers no shm buffer".to_string()));
+            }
         }
+    }
+
+    fn read_frame(&self) -> Result<Image, String> {
         let buffer = self
             .buffer
-            .take()
+            .as_ref()
             .ok_or_else(|| "capture finished without a buffer".to_string())?;
-        let image = decode_wl_shm_frame(
+        let image = decode_frame(
             &buffer.mmap,
             buffer.width,
             buffer.height,
             buffer.stride as usize,
             buffer.format,
-            self.frame_flags,
-        );
-        buffer.buffer.destroy();
-        image
+            self.frame_inverted,
+        )
+        .ok_or_else(|| "compositor sent an invalid frame".to_string())?;
+        let output = self.target_index.and_then(|index| self.outputs.get(index));
+        Ok(match output {
+            Some(output) => undo_transform(image, output.transform),
+            None => image,
+        })
     }
 }
 
@@ -1039,6 +998,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for CaptureState {
                         width: 0,
                         height: 0,
                         has_geometry: false,
+                        transform: wl_output::Transform::Normal,
                     });
                 }
                 "zwlr_screencopy_manager_v1" => {
@@ -1180,15 +1140,26 @@ impl Dispatch<wl_pointer::WlPointer, ()> for CaptureState {
     }
 }
 
-impl Dispatch<zxdg_output_manager_v1::ZxdgOutputManagerV1, ()> for CaptureState {
+impl Dispatch<wl_output::WlOutput, ()> for CaptureState {
     fn event(
-        _: &mut Self,
-        _: &zxdg_output_manager_v1::ZxdgOutputManagerV1,
-        _: zxdg_output_manager_v1::Event,
+        state: &mut Self,
+        wl_output: &wl_output::WlOutput,
+        event: wl_output::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if let wl_output::Event::Geometry {
+            transform: WEnum::Value(transform),
+            ..
+        } = event
+            && let Some(output) = state
+                .outputs
+                .iter_mut()
+                .find(|output| &output.wl_output == wl_output)
+        {
+            output.transform = transform;
+        }
     }
 }
 
@@ -1216,30 +1187,6 @@ impl Dispatch<zxdg_output_v1::ZxdgOutputV1, usize> for CaptureState {
             }
             _ => {}
         }
-    }
-}
-
-impl Dispatch<zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1, ()> for CaptureState {
-    fn event(
-        _: &mut Self,
-        _: &zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
-        _: zwlr_screencopy_manager_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
-impl Dispatch<zwlr_layer_shell_v1::ZwlrLayerShellV1, ()> for CaptureState {
-    fn event(
-        _: &mut Self,
-        _: &zwlr_layer_shell_v1::ZwlrLayerShellV1,
-        _: zwlr_layer_shell_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
     }
 }
 
@@ -1304,104 +1251,137 @@ impl Dispatch<zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1, ()> for CaptureSt
                 height,
                 stride,
             } => {
-                if state
-                    .create_buffer(qh, format, width, height, stride)
-                    .is_err()
-                {
-                    state.frame_failed = true;
-                    state.frame_done = true;
+                if let Err(error) = state.prepare_buffer(qh, format, width, height, stride) {
+                    state.frame_result = Some(Err(error));
+                } else if frame.version() < 3 {
+                    // Older versions do not send BufferDone.
+                    state.copy_frame(frame);
                 }
             }
+            zwlr_screencopy_frame_v1::Event::BufferDone => state.copy_frame(frame),
             zwlr_screencopy_frame_v1::Event::Flags { flags } => {
-                state.frame_flags = match flags {
-                    WEnum::Value(value) => value.bits(),
-                    WEnum::Unknown(value) => value,
-                };
+                state.frame_inverted = matches!(
+                    flags,
+                    WEnum::Value(flags) if flags.contains(zwlr_screencopy_frame_v1::Flags::YInvert)
+                );
             }
             zwlr_screencopy_frame_v1::Event::Ready { .. } => {
-                state.frame_done = true;
+                state.frame_result.get_or_insert(Ok(()));
             }
             zwlr_screencopy_frame_v1::Event::Failed => {
-                state.frame_failed = true;
-                state.frame_done = true;
-            }
-            zwlr_screencopy_frame_v1::Event::BufferDone => {
-                if let Some(buffer) = &state.buffer {
-                    frame.copy(&buffer.buffer);
-                } else {
-                    state.frame_failed = true;
-                    state.frame_done = true;
-                }
+                state
+                    .frame_result
+                    .get_or_insert(Err("compositor failed to capture the region".to_string()));
             }
             _ => {}
         }
     }
 }
 
+delegate_noop!(CaptureState: ignore zxdg_output_manager_v1::ZxdgOutputManagerV1);
+delegate_noop!(CaptureState: ignore zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1);
+delegate_noop!(CaptureState: ignore zwlr_layer_shell_v1::ZwlrLayerShellV1);
 delegate_noop!(CaptureState: ignore wl_shm::WlShm);
 delegate_noop!(CaptureState: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(CaptureState: ignore wl_buffer::WlBuffer);
-delegate_noop!(CaptureState: ignore wl_output::WlOutput);
 delegate_noop!(CaptureState: ignore wl_compositor::WlCompositor);
 delegate_noop!(CaptureState: ignore wl_surface::WlSurface);
 delegate_noop!(CaptureState: ignore wl_region::WlRegion);
 
-fn decode_wl_shm_frame(
-    payload: &[u8],
+/// Reads a pixel as red, green and blue.
+type PixelReader = fn(&[u8]) -> [u8; 3];
+
+/// Size of a pixel in bytes and how to read it. None for unsupported formats.
+fn pixel_reader(format: wl_shm::Format) -> Option<(usize, PixelReader)> {
+    use wl_shm::Format;
+    // Channels of ten bits, as used by HDR and 10-bit outputs.
+    fn deep(pixel: &[u8]) -> [u8; 3] {
+        let value = u32::from_le_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]);
+        [(value >> 22) as u8, (value >> 12) as u8, (value >> 2) as u8]
+    }
+    Some(match format {
+        Format::Argb8888 | Format::Xrgb8888 => (4, |p| [p[2], p[1], p[0]]),
+        Format::Abgr8888 | Format::Xbgr8888 => (4, |p| [p[0], p[1], p[2]]),
+        Format::Rgb888 => (3, |p| [p[2], p[1], p[0]]),
+        Format::Bgr888 => (3, |p| [p[0], p[1], p[2]]),
+        Format::Argb2101010 | Format::Xrgb2101010 => (4, deep),
+        Format::Abgr2101010 | Format::Xbgr2101010 => (4, |p| {
+            let [b, g, r] = deep(p);
+            [r, g, b]
+        }),
+        _ => return None,
+    })
+}
+
+fn decode_frame(
+    data: &[u8],
     width: u32,
     height: u32,
     stride: usize,
-    format: u32,
-    flags: u32,
-) -> Result<Image, String> {
-    const WL_SHM_FORMAT_ARGB8888: u32 = 0;
-    const WL_SHM_FORMAT_XRGB8888: u32 = 1;
-    const WL_SHM_FORMAT_ABGR8888: u32 = 0x3432_4241;
-    const WL_SHM_FORMAT_XBGR8888: u32 = 0x3432_4258;
-
-    let mut image = Image::new(width, height);
-    for y in 0..height {
-        let source_y = if flags & 1 != 0 { height - 1 - y } else { y };
-        let row_start = source_y as usize * stride;
-        for x in 0..width {
-            let offset = row_start + x as usize * 4;
-            let pixel = &payload[offset..offset + 4];
-            let rgba = match format {
-                WL_SHM_FORMAT_ARGB8888 | WL_SHM_FORMAT_XRGB8888 => {
-                    [pixel[2], pixel[1], pixel[0], 255]
-                }
-                WL_SHM_FORMAT_ABGR8888 | WL_SHM_FORMAT_XBGR8888 => {
-                    [pixel[0], pixel[1], pixel[2], 255]
-                }
-                _ => return Err(format!("unsupported wl_shm format: 0x{format:08x}")),
-            };
-            image.put_pixel(x, y, Rgba(rgba));
+    format: wl_shm::Format,
+    inverted: bool,
+) -> Option<Image> {
+    let (size, read) = pixel_reader(format)?;
+    let (row, rows) = (width as usize * size, height as usize);
+    if row == 0 || stride < row || data.len() < stride * rows {
+        return None;
+    }
+    let mut pixels = Vec::with_capacity(width as usize * rows * 4);
+    for y in 0..rows {
+        let y = if inverted { rows - 1 - y } else { y };
+        let source = &data[y * stride..][..row];
+        match format {
+            // By far the most common ones; written so that they are vectorized.
+            wl_shm::Format::Argb8888 | wl_shm::Format::Xrgb8888 => {
+                pixels.extend(source.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], 255]));
+            }
+            _ => pixels.extend(source.chunks_exact(size).flat_map(|pixel| {
+                let [r, g, b] = read(pixel);
+                [r, g, b, 255]
+            })),
         }
     }
-    Ok(image)
+    Image::from_raw(width, height, pixels)
+}
+
+/// Turns a frame upright: on rotated outputs, frames arrive the way the
+/// monitor receives them.
+fn undo_transform(image: Image, transform: wl_output::Transform) -> Image {
+    use wl_output::Transform;
+    let mut image = match transform {
+        Transform::_90 | Transform::Flipped90 => imageops::rotate90(&image),
+        Transform::_180 | Transform::Flipped180 => imageops::rotate180(&image),
+        Transform::_270 | Transform::Flipped270 => imageops::rotate270(&image),
+        _ => image,
+    };
+    if matches!(
+        transform,
+        Transform::Flipped | Transform::Flipped90 | Transform::Flipped180 | Transform::Flipped270
+    ) {
+        imageops::flip_horizontal_in_place(&mut image);
+    }
+    image
 }
 
 fn resolve_accent_color() -> [u8; 3] {
-    if let Ok(value) = env::var("WL_LONGSHOT_OVERLAY_COLOR") {
-        if let Some(color) = parse_color(&value) {
-            return color;
-        }
+    if let Ok(value) = env::var("WL_LONGSHOT_OVERLAY_COLOR")
+        && let Some(color) = parse_color(&value)
+    {
+        return color;
     }
 
-    let mut paths = Vec::new();
-    if let Some(config_home) = env::var_os("XDG_CONFIG_HOME") {
-        let config_home = PathBuf::from(config_home);
-        paths.push(config_home.join("gtk-4.0/gtk.css"));
-        paths.push(config_home.join("gtk-3.0/gtk.css"));
-        paths.push(config_home.join("waybar/colors.css"));
-        paths.push(config_home.join("swayosd/colors.css"));
-    } else if let Some(home) = env::var_os("HOME") {
-        let config_home = PathBuf::from(home).join(".config");
-        paths.push(config_home.join("gtk-4.0/gtk.css"));
-        paths.push(config_home.join("gtk-3.0/gtk.css"));
-        paths.push(config_home.join("waybar/colors.css"));
-        paths.push(config_home.join("swayosd/colors.css"));
-    }
+    let config_home = env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
+    let paths = config_home.iter().flat_map(|config_home| {
+        [
+            "gtk-4.0/gtk.css",
+            "gtk-3.0/gtk.css",
+            "waybar/colors.css",
+            "swayosd/colors.css",
+        ]
+        .map(|path| config_home.join(path))
+    });
 
     let names = ["accent_color", "theme_selected_bg_color", "primary"];
     for path in paths {
@@ -1418,28 +1398,23 @@ fn resolve_accent_color() -> [u8; 3] {
     [255, 255, 255]
 }
 
+/// Finds `@define-color name value` or a property with `name` in its name.
+/// Definitions that refer to other colors are passed over.
 fn find_css_color(content: &str, name: &str) -> Option<[u8; 3]> {
-    for line in content.lines() {
-        let line = line.trim();
-        if !line.contains(name) {
-            continue;
-        }
-        if line.starts_with("@define-color") {
-            let mut parts = line.trim_end_matches(';').split_whitespace();
-            let _directive = parts.next();
-            let css_name = parts.next();
-            let value = parts.next();
-            if css_name == Some(name) {
-                if let Some(value) = value {
-                    return parse_color(value);
-                }
+    content.lines().find_map(|line| {
+        let line = line.trim().trim_end_matches(';');
+        let value = match line.strip_prefix("@define-color") {
+            Some(definition) => {
+                let (defined, value) = definition.trim().split_once(char::is_whitespace)?;
+                (defined == name).then_some(value)?
             }
-        }
-        if let Some((_, value)) = line.split_once(':') {
-            return parse_color(value.trim().trim_end_matches(';'));
-        }
-    }
-    None
+            None => {
+                let (property, value) = line.split_once(':')?;
+                property.contains(name).then_some(value)?
+            }
+        };
+        parse_color(value)
+    })
 }
 
 pub fn parse_color(value: &str) -> Option<[u8; 3]> {
@@ -1458,6 +1433,9 @@ pub fn parse_color(value: &str) -> Option<[u8; 3]> {
 }
 
 fn parse_hex_color(hex: &str) -> Option<[u8; 3]> {
+    if !hex.is_ascii() {
+        return None;
+    }
     match hex.len() {
         6 | 8 => Some([
             u8::from_str_radix(&hex[0..2], 16).ok()?,
@@ -1495,10 +1473,9 @@ fn draw_preview_image(
     accent: [u8; 3],
     source_pos: u32,
     frame_len: u32,
-    edge: PreviewEdge,
+    edge: Option<Edge>,
     capture_pos: u32,
     capture_len: u32,
-    crop_enabled: bool,
     crop_top: u32,
     crop_bottom: u32,
 ) {
@@ -1556,23 +1533,21 @@ fn draw_preview_image(
         capture_len,
         accent,
     );
-    if crop_enabled {
-        draw_crop_overlay(
-            buffer,
-            stride,
-            width,
-            height,
-            image,
-            padding,
-            padding,
-            content_width,
-            content_height,
-            viewport,
-            crop_top,
-            crop_bottom,
-            accent,
-        );
-    }
+    draw_crop_overlay(
+        buffer,
+        stride,
+        width,
+        height,
+        image,
+        padding,
+        padding,
+        content_width,
+        content_height,
+        viewport,
+        crop_top,
+        crop_bottom,
+        accent,
+    );
 
     stroke_rect(
         buffer,
@@ -1616,7 +1591,6 @@ fn preview_interaction(
         viewport,
         crop_top: options.crop_top,
         crop_bottom: options.crop_bottom,
-        crop_enabled: options.crop_enabled,
     }
 }
 
@@ -2119,7 +2093,7 @@ fn preview_viewport(
     draw_height: u32,
     source_pos: u32,
     frame_len: u32,
-    edge: PreviewEdge,
+    edge: Option<Edge>,
 ) -> PreviewViewport {
     let scaled_height = scale_height_for_width(image.width(), image.height(), draw_width);
     let max_scaled_start = scaled_height.saturating_sub(draw_height);
@@ -2129,10 +2103,10 @@ fn preview_viewport(
         .min(image.height() as u64) as u32;
     let max_source_start = image.height().saturating_sub(source_len);
     let source_start = match edge {
-        PreviewEdge::End => source_pos
+        Some(Edge::End) => source_pos
             .saturating_add(frame_len)
             .saturating_sub(source_len),
-        PreviewEdge::Start | PreviewEdge::None => source_pos,
+        _ => source_pos,
     }
     .min(max_source_start);
     let scaled_start = ((source_start as u64 * scaled_height as u64) / image.height() as u64)
@@ -2425,4 +2399,89 @@ fn put_argb_pixel_checked(
         return;
     }
     put_argb_pixel(buffer, stride, x as u32, y as u32, rgba);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wl_shm::Format;
+
+    #[test]
+    fn geometry_survives_a_round_trip() {
+        let rect = Rect::parse("-10,20 300x400").expect("geometry");
+        assert_eq!(
+            (rect.x, rect.y, rect.width, rect.height),
+            (-10, 20, 300, 400)
+        );
+        assert_eq!(rect.to_string(), "-10,20 300x400");
+        for invalid in ["", "1,2", "1,2 0x5", "a,b 1x1"] {
+            assert!(Rect::parse(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn decodes_the_formats_of_compositors() {
+        let deep = |high: u32, middle: u32, low: u32| {
+            (high << 20 | middle << 10 | low).to_le_bytes().to_vec()
+        };
+        let cases = [
+            (Format::Xrgb8888, vec![3, 2, 1, 9]),
+            (Format::Argb8888, vec![3, 2, 1, 9]),
+            (Format::Xbgr8888, vec![1, 2, 3, 9]),
+            (Format::Rgb888, vec![3, 2, 1]),
+            (Format::Bgr888, vec![1, 2, 3]),
+            (Format::Xrgb2101010, deep(4, 8, 12)),
+            (Format::Xbgr2101010, deep(12, 8, 4)),
+        ];
+        for (format, pixel) in cases {
+            let image = decode_frame(&pixel, 1, 1, pixel.len(), format, false);
+            let image = image.unwrap_or_else(|| panic!("{format:?}"));
+            assert_eq!(image.as_raw(), &[1, 2, 3, 255], "{format:?}");
+        }
+        assert!(decode_frame(&[0; 8], 1, 1, 8, Format::Abgr16161616f, false).is_none());
+    }
+
+    #[test]
+    fn decoding_respects_stride_and_direction() {
+        let data = [0, 0, 1, 0, 9, 9, 9, 9, 0, 0, 2, 0, 9, 9, 9, 9];
+        let reds = |inverted| {
+            let image = decode_frame(&data, 1, 2, 8, Format::Xrgb8888, inverted).expect("image");
+            [image.get_pixel(0, 0)[0], image.get_pixel(0, 1)[0]]
+        };
+        assert_eq!(reds(false), [1, 2]);
+        assert_eq!(reds(true), [2, 1]);
+        assert!(decode_frame(&data, 1, 3, 8, Format::Xrgb8888, false).is_none());
+    }
+
+    #[test]
+    fn frames_of_rotated_outputs_are_turned_upright() {
+        use wl_output::Transform;
+        // Upright, this reads 1 2 / 3 4; below is what a monitor receives.
+        let cases = [
+            (Transform::Normal, [1, 2, 3, 4]),
+            (Transform::_90, [2, 4, 1, 3]),
+            (Transform::_180, [4, 3, 2, 1]),
+            (Transform::_270, [3, 1, 4, 2]),
+            (Transform::Flipped, [2, 1, 4, 3]),
+            (Transform::Flipped180, [3, 4, 1, 2]),
+        ];
+        for (transform, received) in cases {
+            let pixel = |x, y| image::Rgba([received[(y * 2 + x) as usize], 0, 0, 255]);
+            let upright = undo_transform(Image::from_fn(2, 2, pixel), transform);
+            let reds: Vec<u8> = upright.pixels().map(|pixel| pixel[0]).collect();
+            assert_eq!(reds, [1, 2, 3, 4], "{transform:?}");
+        }
+    }
+
+    #[test]
+    fn finds_colors_in_css() {
+        let css = "@define-color accent_color @blue_3;\n\
+                   @define-color accent_color_2 #111111;\n\
+                   @define-color accent_color rgb(1, 2, 3);\n\
+                   --primary: #abc;";
+        assert_eq!(find_css_color(css, "accent_color"), Some([1, 2, 3]));
+        assert_eq!(find_css_color(css, "primary"), Some([0xaa, 0xbb, 0xcc]));
+        assert_eq!(find_css_color(css, "missing"), None);
+        assert_eq!(parse_color("#ä1"), None);
+    }
 }
